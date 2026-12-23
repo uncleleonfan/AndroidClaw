@@ -191,6 +191,7 @@ class RoomSessionRepository(private val db: ClawDatabase) : SessionRepository {
                 parentId = command.userMessageId,
                 role = MessageRole.ASSISTANT,
                 status = MessageStatus.PENDING,
+                content = command.initialContent ?: MessageContent.Empty,
                 modelSnapshot = command.model,
                 currentRunId = command.runId,
                 createdAt = now,

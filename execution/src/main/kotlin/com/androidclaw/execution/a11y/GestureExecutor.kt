@@ -76,7 +76,7 @@ class GestureExecutor(
             node.bounds.centerY.let { y -> x to y }
         } ?: when (target) {
             is Target.ByCoords -> target.x to target.y
-            else -> return "未找到目标节点：${target}"
+            else -> throw IllegalStateException("未找到目标节点：${target}")
         }
         val duration = if (longPress) 600L else 120L
         val dispatched = dispatchStroke(service, point.first, point.second, point.first + 1, point.second + 1, duration)

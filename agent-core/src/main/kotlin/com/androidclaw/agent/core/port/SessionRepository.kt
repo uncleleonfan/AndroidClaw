@@ -31,6 +31,8 @@ data class SendCommit(
     val model: ModelSnapshot,
     val ownerInstanceId: String,
     val now: Long,
+    /** 任务型消息可在创建时写入 TaskCard 等内容块；普通聊天为 null。 */
+    val initialContent: MessageContent? = null,
 )
 
 data class RegenerateCommit(

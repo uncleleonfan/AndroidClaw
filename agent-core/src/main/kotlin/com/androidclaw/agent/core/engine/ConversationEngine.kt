@@ -2,9 +2,11 @@ package com.androidclaw.agent.core.engine
 
 import com.androidclaw.agent.core.model.Clock
 import com.androidclaw.agent.core.model.CommandOutcome
+import com.androidclaw.agent.core.model.ContentBlock
 import com.androidclaw.agent.core.model.CommandRejection
 import com.androidclaw.agent.core.model.EditAndResendCommand
 import com.androidclaw.agent.core.model.IdGenerator
+import com.androidclaw.agent.core.model.MessageContent
 import com.androidclaw.agent.core.model.MessageId
 import com.androidclaw.agent.core.model.MessageRole
 import com.androidclaw.agent.core.model.MessageStatus
@@ -17,6 +19,7 @@ import com.androidclaw.agent.core.model.RunId
 import com.androidclaw.agent.core.model.RunSpec
 import com.androidclaw.agent.core.model.SendMessageCommand
 import com.androidclaw.agent.core.model.SessionId
+import com.androidclaw.agent.core.model.TaskCardStatus
 import com.androidclaw.agent.core.port.ChatModelGateway
 import com.androidclaw.agent.core.port.EditResendCommit
 import com.androidclaw.agent.core.port.RegenerateCommit
@@ -38,11 +41,17 @@ class ConversationEngine(
     private val assembler: ContextAssembler,
     private val idGenerator: IdGenerator,
     private val clock: Clock,
+    private val intentRouter: IntentRouter = IntentRouter(),
 ) {
     private val sessionLocks = ConcurrentHashMap<SessionId, Mutex>()
 
     private fun lockFor(sessionId: SessionId): Mutex =
         sessionLocks.computeIfAbsent(sessionId) { Mutex() }
+
+    suspend fun resolveConfirmation(sessionId: SessionId, confirmationId: String, approve: Boolean): Boolean =
+        lockFor(sessionId).withLock {
+            runtime.resolveConfirmation(sessionId, confirmationId, approve)
+        }
 
     suspend fun send(command: SendMessageCommand): CommandOutcome = lockFor(command.sessionId).withLock {
         runtime.ensureRecovered()
@@ -52,22 +61,80 @@ class ConversationEngine(
         if (command.text.isBlank()) {
             return@withLock CommandOutcome.Rejected(CommandRejection.EMPTY_INPUT)
         }
+        val routed = intentRouter.route(
+            utterance = command.text,
+            activeRun = runtime.activeRunView(command.sessionId),
+        )
+        when (routed) {
+            is RoutedIntent.Control -> {
+                runtime.clearSuspendedTask(command.sessionId)
+                runtime.cancel(command.sessionId, null)
+                return@withLock CommandOutcome.Done
+            }
+            is RoutedIntent.ResumeSuspended -> {
+                val suspended = runtime.suspendedTask(command.sessionId)
+                runtime.clearSuspendedTask(command.sessionId)
+                if (suspended != null) {
+                    return@withLock sendInternal(
+                        command = command,
+                        taskGoal = suspended.goal,
+                        taskAppName = suspended.appName,
+                        taskPackageName = suspended.packageName,
+                        resumeNote = routed.text,
+                    )
+                }
+            }
+            is RoutedIntent.AppTask -> {
+                return@withLock sendInternal(
+                    command = command,
+                    taskGoal = routed.goal,
+                    taskAppName = routed.appHint,
+                    taskPackageName = null,
+                    resumeNote = null,
+                )
+            }
+            is RoutedIntent.Chat -> Unit
+        }
+        sendInternal(command)
+    }
+
+    private suspend fun sendInternal(
+        command: SendMessageCommand,
+        taskGoal: String? = null,
+        taskAppName: String? = null,
+        taskPackageName: String? = null,
+        resumeNote: String? = null,
+    ): CommandOutcome {
         val session = repository.getSession(command.sessionId)
         repository.getActiveRun(command.sessionId)?.let {
-            return@withLock CommandOutcome.AlreadyRunning(it.id)
+            return CommandOutcome.AlreadyRunning(it.id)
         }
         val effectiveOverride = command.modelOverride ?: session?.modelOverride
         val readiness = gateway.resolveReadiness(effectiveOverride)
         if (!readiness.ready || readiness.modelId.isNullOrBlank()) {
-            return@withLock CommandOutcome.Rejected(CommandRejection.CONFIG_MISSING)
+            return CommandOutcome.Rejected(CommandRejection.CONFIG_MISSING)
         }
         if (!fitsContext(command.text, readiness)) {
-            return@withLock CommandOutcome.Rejected(CommandRejection.CONTEXT_OVERFLOW)
+            return CommandOutcome.Rejected(CommandRejection.CONTEXT_OVERFLOW)
         }
 
         val assistantMessageId = MessageId(idGenerator.newId())
         val runId = RunId(idGenerator.newId())
         val model = readiness.toSnapshot()
+        val initialContent = taskGoal?.let { goal ->
+            MessageContent(
+                blocks = listOf(
+                    ContentBlock.TaskCard(
+                        id = "card-${runId.value}",
+                        goal = goal,
+                        appName = taskAppName,
+                        packageName = taskPackageName,
+                        status = TaskCardStatus.RUNNING,
+                        startedAt = command.requestedAt,
+                    ),
+                ),
+            )
+        }
         val committed = repository.commitSend(
             SendCommit(
                 sessionId = command.sessionId,
@@ -80,28 +147,41 @@ class ConversationEngine(
                 model = model,
                 ownerInstanceId = runtime.processInstanceId,
                 now = command.requestedAt,
+                initialContent = initialContent,
             ),
         )
         if (!committed) {
             val active = repository.getActiveRun(command.sessionId)
-            return@withLock when {
+            return when {
                 active != null -> CommandOutcome.AlreadyRunning(active.id)
                 repository.getMessage(command.clientMessageId) != null ->
                     CommandOutcome.Rejected(CommandRejection.STALE_STATE)
                 else -> CommandOutcome.Rejected(CommandRejection.STORAGE_ERROR)
             }
         }
-        runtime.launch(
-            buildSpec(
-                sessionId = command.sessionId,
-                runId = runId,
-                assistantMessageId = assistantMessageId,
-                requestMessageId = command.clientMessageId,
-                override = effectiveOverride,
-                readiness = readiness,
-            ),
+        val spec = buildSpec(
+            sessionId = command.sessionId,
+            runId = runId,
+            assistantMessageId = assistantMessageId,
+            requestMessageId = command.clientMessageId,
+            override = effectiveOverride,
+            readiness = readiness,
         )
-        CommandOutcome.Accepted(
+        if (taskGoal != null) {
+            runtime.launchTask(
+                spec = spec,
+                task = com.androidclaw.agent.core.port.TaskRunSpec(
+                    sessionId = command.sessionId,
+                    goal = taskGoal,
+                    appName = taskAppName,
+                    packageName = taskPackageName,
+                    resumeNote = resumeNote,
+                ),
+            )
+        } else {
+            runtime.launch(spec)
+        }
+        return CommandOutcome.Accepted(
             sessionId = command.sessionId,
             runId = runId,
             assistantMessageId = assistantMessageId,

@@ -80,6 +80,10 @@ data class RunSnapshot(
     val reasoning: String = "",
     val startedAt: Long,
     val firstTokenAt: Long?,
+    /** 全量内容块：文本之外还包括 TaskCard / OperationStep / Confirmation / Handoff。 */
+    val blocks: List<ContentBlock> = emptyList(),
+    val taskPhase: TaskPhase? = null,
+    val pendingConfirmationId: String? = null,
 )
 
 sealed interface RuntimeEvent {

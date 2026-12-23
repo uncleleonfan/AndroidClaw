@@ -10,10 +10,9 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import com.androidclaw.execution.R
-import com.androidclaw.execution.api.DeviceExecutionEngine
-import com.androidclaw.execution.api.ExecutionState
+import com.androidclaw.execution.api.TaskControl
 
-/** 常驻通知：显示进度，并提供停止/暂停入口。急停最终落到 DeviceExecutionEngine.cancel()。 */
+/** 常驻通知：显示执行进度并提供急停；急停落到应用级会话运行时的取消信号。 */
 class ExecutionForegroundService : Service() {
 
     override fun onCreate() {
@@ -32,13 +31,8 @@ class ExecutionForegroundService : Service() {
                 notify(message, step)
             }
             ACTION_STOP -> {
-                engineProvider?.invoke()?.cancel()
+                controlProvider?.invoke()?.cancel()
                 stopSelf()
-            }
-            ACTION_PAUSE -> {
-                val engine = engineProvider?.invoke()
-                if (engine?.state?.value?.state == ExecutionState.PAUSED) engine.resume() else engine?.pause()
-                engine?.let { notify(it.state.value.message, it.state.value.stepIndex) }
             }
             else -> stopSelf()
         }
@@ -73,7 +67,7 @@ class ExecutionForegroundService : Service() {
             .setOngoing(true)
             .setContentIntent(PendingIntent.getService(
                 this, 0,
-                Intent(this, ExecutionForegroundService::class.java).setAction(ACTION_PAUSE),
+                Intent(this, ExecutionForegroundService::class.java).setAction(ACTION_STOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             ))
             .addAction(
@@ -95,13 +89,12 @@ class ExecutionForegroundService : Service() {
         const val ACTION_START = "com.androidclaw.execution.START"
         const val ACTION_UPDATE = "com.androidclaw.execution.UPDATE"
         const val ACTION_STOP = "com.androidclaw.execution.STOP"
-        const val ACTION_PAUSE = "com.androidclaw.execution.PAUSE"
         const val EXTRA_STEP = "step"
         const val EXTRA_MESSAGE = "message"
 
-        /** 由 AppContainer 注入，避免-Service 直接依赖构造参数。 */
+        /** 由 AppContainer 注入，避免 Service 直接依赖构造参数。 */
         @Volatile
-        var engineProvider: (() -> DeviceExecutionEngine)? = null
+        var controlProvider: (() -> TaskControl)? = null
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, ExecutionForegroundService::class.java).setAction(ACTION_START))

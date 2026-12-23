@@ -1,9 +1,8 @@
 package com.androidclaw.execution.api
 
-/**
- * 执行层。M0 只实现无障碍树层；视觉层留待后续阶段。
- * 注意：这里没有 STRUCTURED（L0 结构化层），本期明确不做。
- */
+/** 分层执行引擎的层级标识；首期仅实现无障碍树层，其余为预留扩展位。 */
 enum class ExecutionLayer {
+    STRUCTURED,
     TREE,
+    VISION,
 }

@@ -2,6 +2,7 @@ package com.androidclaw.feature.session
 
 import androidx.compose.runtime.Immutable
 import com.androidclaw.agent.core.model.AttachmentId
+import com.androidclaw.agent.core.model.ContentBlock
 import com.androidclaw.agent.core.model.GenerationError
 import com.androidclaw.agent.core.model.GenerationErrorCode
 import com.androidclaw.agent.core.model.MessageId
@@ -20,6 +21,7 @@ import com.androidclaw.agent.core.model.SessionId
 import com.androidclaw.agent.core.model.SessionMode
 import com.androidclaw.agent.core.model.SessionStatus
 import com.androidclaw.agent.core.model.CommandRejection
+import com.androidclaw.agent.core.model.TaskPhase
 import com.androidclaw.agent.core.model.TitleSource
 import com.androidclaw.feature.session.list.SessionListItemUi
 
@@ -34,9 +36,32 @@ enum class ModelSettingsReason { USER, NOT_CONFIGURED, AUTH_FAILED }
 @Immutable
 data class UiError(val message: String)
 
+/** 助手消息中的操作类内容块；Text / Reasoning 仍由 plainText / reasoningText 单独渲染。 */
 sealed interface MessageBlockUi {
     @Immutable
     data class Text(val text: String) : MessageBlockUi
+
+    @Immutable
+    data class TaskCard(val data: ContentBlock.TaskCard) : MessageBlockUi
+
+    @Immutable
+    data class OperationStep(val data: ContentBlock.OperationStep) : MessageBlockUi
+
+    @Immutable
+    data class Confirmation(val data: ContentBlock.Confirmation) : MessageBlockUi
+
+    @Immutable
+    data class Handoff(val data: ContentBlock.Handoff) : MessageBlockUi
+}
+
+fun List<ContentBlock>.toOperationBlocks(): List<MessageBlockUi> = mapNotNull { block ->
+    when (block) {
+        is ContentBlock.TaskCard -> MessageBlockUi.TaskCard(block)
+        is ContentBlock.OperationStep -> MessageBlockUi.OperationStep(block)
+        is ContentBlock.Confirmation -> MessageBlockUi.Confirmation(block)
+        is ContentBlock.Handoff -> MessageBlockUi.Handoff(block)
+        is ContentBlock.Text, is ContentBlock.Reasoning, is ContentBlock.Image -> null
+    }
 }
 
 @Immutable
@@ -80,6 +105,8 @@ sealed interface GenerationUi {
         val runId: RunId? = null,
         val assistantMessageId: MessageId? = null,
         val stopping: Boolean = false,
+        val taskPhase: TaskPhase? = null,
+        val pendingConfirmationId: String? = null,
     ) : GenerationUi
 }
 
@@ -154,12 +181,15 @@ sealed interface SessionEffect {
     data class OpenLink(val url: String) : SessionEffect
     data class ShowSnackbar(val message: String) : SessionEffect
     data object NavigateBack : SessionEffect
+    data object OpenAccessibilitySettings : SessionEffect
 }
 
 sealed interface SessionIntent {
     data class Load(val sessionId: SessionId) : SessionIntent
     data class Send(val text: String, val attachmentIds: List<AttachmentId> = emptyList()) : SessionIntent
     data class Stop(val runId: RunId? = null) : SessionIntent
+    data class ResolveConfirmation(val confirmationId: String, val approve: Boolean) : SessionIntent
+    data object OpenAccessibilitySettings : SessionIntent
     data class RetryGeneration(val assistantMessageId: MessageId) : SessionIntent
     data class Regenerate(val assistantMessageId: MessageId) : SessionIntent
     data class BeginEdit(val messageId: MessageId) : SessionIntent
@@ -219,6 +249,11 @@ sealed interface SessionUiCommand {
     ) : SessionUiCommand
 
     data class Stop(val sessionId: SessionId, val runId: RunId?) : SessionUiCommand
+    data class ResolveConfirmation(
+        val sessionId: SessionId,
+        val confirmationId: String,
+        val approve: Boolean,
+    ) : SessionUiCommand
     data class Retry(
         val sessionId: SessionId,
         val assistantMessageId: MessageId,
@@ -364,7 +399,7 @@ fun SessionDetailSnapshot.messagesToUi(): List<MessageUi> = messages.map { messa
     MessageUi(
         id = message.id,
         role = message.role,
-        blocks = listOf(MessageBlockUi.Text(message.plainText)),
+        blocks = message.content.blocks.toOperationBlocks(),
         plainText = message.plainText,
         reasoningText = message.content.reasoningText(),
         status = message.status,

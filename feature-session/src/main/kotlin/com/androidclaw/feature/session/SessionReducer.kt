@@ -100,6 +100,18 @@ class SessionReducer {
             }
         }
 
+        is SessionIntent.ResolveConfirmation -> ReduceResult(
+            state,
+            listOf(
+                SessionUiCommand.ResolveConfirmation(state.sessionId, intent.confirmationId, intent.approve),
+            ),
+        )
+
+        SessionIntent.OpenAccessibilitySettings -> ReduceResult(
+            state,
+            listOf(SessionUiCommand.EmitEffect(SessionEffect.OpenAccessibilitySettings)),
+        )
+
         is SessionIntent.RetryGeneration -> {
             val target = state.messages.firstOrNull { it.id == intent.assistantMessageId }
             if (state.isBusy || target == null || target.role != MessageRole.ASSISTANT ||
@@ -441,6 +453,8 @@ class SessionReducer {
             runId = snapshot.runId,
             assistantMessageId = snapshot.assistantMessageId,
             stopping = busy?.stopping ?: false,
+            taskPhase = snapshot.taskPhase,
+            pendingConfirmationId = snapshot.pendingConfirmationId,
         )
         val messages = applyStreamingSnapshot(state.messages, snapshot)
         return ReduceResult(
@@ -591,11 +605,12 @@ class SessionReducer {
         } else {
             MessageStatus.PENDING
         }
+        val operationBlocks = snapshot.blocks.toOperationBlocks()
         val index = messages.indexOfFirst { it.id == snapshot.assistantMessageId }
         if (index >= 0) {
             val existing = messages[index]
             val updated = existing.copy(
-                blocks = listOf(MessageBlockUi.Text(snapshot.content)),
+                blocks = operationBlocks,
                 plainText = snapshot.content,
                 reasoningText = snapshot.reasoning,
                 status = streamingStatus,
@@ -608,7 +623,7 @@ class SessionReducer {
         val placeholder = MessageUi(
             id = snapshot.assistantMessageId,
             role = MessageRole.ASSISTANT,
-            blocks = listOf(MessageBlockUi.Text(snapshot.content)),
+            blocks = operationBlocks,
             plainText = snapshot.content,
             reasoningText = snapshot.reasoning,
             status = streamingStatus,

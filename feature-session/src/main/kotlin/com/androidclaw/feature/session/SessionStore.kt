@@ -162,6 +162,14 @@ class SessionStore(
                 }
             }
 
+            is SessionUiCommand.ResolveConfirmation -> {
+                commandExecutor.submit(sessionId) {
+                    runCatching {
+                        engine.resolveConfirmation(sessionId, command.confirmationId, command.approve)
+                    }
+                }
+            }
+
             is SessionUiCommand.Retry -> {
                 submitCommand(command.requestId, command.now) {
                     engine.retry(

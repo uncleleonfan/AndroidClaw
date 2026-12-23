@@ -172,6 +172,7 @@ class InMemorySessionRepository : SessionRepository {
             parentId = command.userMessageId,
             role = MessageRole.ASSISTANT,
             status = MessageStatus.PENDING,
+            content = command.initialContent ?: MessageContent.Empty,
             currentRunId = command.runId,
             createdAt = now,
             updatedAt = now,

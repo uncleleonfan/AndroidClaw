@@ -10,13 +10,12 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
-import com.androidclaw.execution.api.DeviceExecutionEngine
-import com.androidclaw.execution.api.ExecutionState
+import com.androidclaw.execution.api.TaskControl
 
-/** 悬浮球：停止/暂停/继续。无悬浮窗权限时静默降级，由通知栏与应用内按钮承担急停。 */
+/** 悬浮球：展开急停面板。无悬浮窗权限时静默降级，由通知栏与对话「停」承担急停。 */
 class FloatingBallController(
     private val context: Context,
-    private val engine: DeviceExecutionEngine,
+    private val taskControl: TaskControl,
 ) {
     private val windowManager = context.getSystemService(WindowManager::class.java)
     private var container: LinearLayout? = null
@@ -38,25 +37,16 @@ class FloatingBallController(
         }
 
         val stopButton = Button(context).apply {
-            text = "停止"
+            text = "停止执行"
             setBackgroundColor(Color.parseColor("#DDC62828"))
             setTextColor(Color.WHITE)
-            setOnClickListener { engine.cancel(); hide() }
-        }
-        val pauseButton = Button(context).apply {
-            text = "暂停/继续"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#DD37474F"))
-            setOnClickListener {
-                if (engine.state.value.state == ExecutionState.PAUSED) engine.resume() else engine.pause()
-            }
+            setOnClickListener { taskControl.cancel(); hide() }
         }
 
         val panelView = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             addView(stopButton)
-            addView(pauseButton)
         }
 
         val root = LinearLayout(context).apply {

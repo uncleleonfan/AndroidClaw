@@ -5,6 +5,7 @@ import android.content.Context
 import com.androidclaw.agent.core.engine.ContextAssembler
 import com.androidclaw.agent.core.engine.ConversationEngine
 import com.androidclaw.agent.core.engine.ConversationRuntime
+import com.androidclaw.agent.core.engine.IntentRouter
 import com.androidclaw.agent.core.engine.RuntimeLimits
 import com.androidclaw.agent.core.engine.SessionCommandExecutor
 import com.androidclaw.agent.core.engine.TitleService
@@ -21,13 +22,17 @@ import com.androidclaw.core.data.repository.RoomSessionRepository
 import com.androidclaw.core.data.repository.SharedPrefsModelConfigStore
 import com.androidclaw.core.data.security.AndroidKeystoreSecureStore
 import com.androidclaw.core.data.security.SecureStore
-import com.androidclaw.providers.OpenAiCompatibleGateway
 import com.androidclaw.execution.a11y.ClawAccessibilityService
 import com.androidclaw.execution.api.DeviceBridgeProvider
-import com.androidclaw.execution.api.DeviceExecutionEngine
+import com.androidclaw.execution.api.TaskControl
+import com.androidclaw.execution.app.AndroidAppLauncher
+import com.androidclaw.execution.app.AndroidAppResolver
+import com.androidclaw.execution.app.BuiltinAppAliases
+import com.androidclaw.execution.core.ConversationalTaskRunner
 import com.androidclaw.execution.core.ModelActionProvider
 import com.androidclaw.execution.overlay.ExecutionForegroundService
 import com.androidclaw.execution.overlay.FloatingBallController
+import com.androidclaw.providers.OpenAiCompatibleGateway
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,10 +56,6 @@ class AndroidClawApp : Application() {
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
-    init {
-        ExecutionForegroundService.engineProvider = { deviceExecutionEngine }
-    }
-
     val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val clock: Clock = SystemClock
     val idGenerator: IdGenerator = SystemIdGenerator
@@ -66,6 +67,17 @@ class AppContainer(context: Context) {
     val gateway: ChatModelGateway by lazy { OpenAiCompatibleGateway(modelConfigStore) }
     val contextAssembler: ContextAssembler by lazy { ContextAssembler() }
 
+    val bridgeProvider: DeviceBridgeProvider = DeviceBridgeProvider { ClawAccessibilityService.instance }
+    val appResolver: AndroidAppResolver by lazy { AndroidAppResolver(appContext) }
+    val appLauncher: AndroidAppLauncher by lazy { AndroidAppLauncher(bridgeProvider, appResolver) }
+    val taskRunner: ConversationalTaskRunner by lazy {
+        ConversationalTaskRunner(
+            bridgeProvider = bridgeProvider,
+            actionProvider = ModelActionProvider(gateway),
+            clock = clock,
+        )
+    }
+
     val runtime: ConversationRuntime by lazy {
         ConversationRuntime(
             gateway = gateway,
@@ -75,7 +87,14 @@ class AppContainer(context: Context) {
             scope = applicationScope,
             limits = RuntimeLimits(),
             terminalHook = TitleService(sessionRepository, gateway, clock),
+            appResolver = appResolver,
+            appLauncher = appLauncher,
+            taskRunner = taskRunner,
         )
+    }
+
+    val intentRouter: IntentRouter by lazy {
+        IntentRouter(knownAppNames = BuiltinAppAliases.entries.flatMap { it.keywords })
     }
 
     val engine: ConversationEngine by lazy {
@@ -86,22 +105,42 @@ class AppContainer(context: Context) {
             assembler = contextAssembler,
             idGenerator = idGenerator,
             clock = clock,
+            intentRouter = intentRouter,
         )
     }
 
     val commandExecutor: SessionCommandExecutor by lazy { SessionCommandExecutor(applicationScope) }
 
-    val deviceExecutionEngine: DeviceExecutionEngine by lazy {
-        DeviceExecutionEngine(
-            bridgeProvider = DeviceBridgeProvider { ClawAccessibilityService.instance },
-            actionProvider = ModelActionProvider(gateway),
-            clock = clock,
-            scope = applicationScope,
-        )
+    val taskControl: TaskControl = object : TaskControl {
+        override fun cancel() {
+            applicationScope.launch { runCatching { runtime.cancelAll() } }
+        }
+
+        override fun isActive(): Boolean = runtime.taskProgress.value.running
+
+        override fun statusText(): String = runtime.taskProgress.value.message
+
+        override fun stepIndex(): Int = runtime.taskProgress.value.stepIndex
     }
 
     val floatingBall: FloatingBallController by lazy {
-        FloatingBallController(appContext, deviceExecutionEngine)
+        FloatingBallController(appContext, taskControl)
+    }
+
+    init {
+        ExecutionForegroundService.controlProvider = { taskControl }
+        applicationScope.launch {
+            runtime.taskProgress.collect { progress ->
+                if (progress.running) {
+                    ExecutionForegroundService.start(appContext)
+                    floatingBall.show()
+                    ExecutionForegroundService.update(appContext, progress.message, progress.stepIndex)
+                } else {
+                    ExecutionForegroundService.stop(appContext)
+                    floatingBall.hide()
+                }
+            }
+        }
     }
 
     /** 后台预热数据库与密钥、执行进程中断恢复；失败不影响后续页面按需重试。 */

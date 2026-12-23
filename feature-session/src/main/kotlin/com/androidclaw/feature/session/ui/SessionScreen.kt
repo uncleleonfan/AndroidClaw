@@ -2,6 +2,7 @@ package com.androidclaw.feature.session.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -86,6 +87,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.androidclaw.agent.core.model.ContentBlock
 import com.androidclaw.agent.core.model.ErrorAction
 import com.androidclaw.agent.core.model.GenerationError
 import com.androidclaw.agent.core.model.GenerationErrorCode
@@ -94,6 +96,7 @@ import com.androidclaw.agent.core.model.MessageStatus
 import com.androidclaw.feature.session.ComposerUi
 import com.androidclaw.feature.session.GenerationUi
 import com.androidclaw.feature.session.LoadPhase
+import com.androidclaw.feature.session.MessageBlockUi
 import com.androidclaw.feature.session.MessageUi
 import com.androidclaw.feature.session.ModelNoticeUi
 import com.androidclaw.feature.session.NoticeUi
@@ -153,6 +156,13 @@ fun SessionRoute(
                 }
 
                 is SessionEffect.ShowSnackbar -> snackbarHostState.showSnackbar(effect.message)
+                SessionEffect.OpenAccessibilitySettings -> {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }.onFailure {
+                        snackbarHostState.showSnackbar("无法打开无障碍设置，请在系统设置中手动开启")
+                    }
+                }
                 SessionEffect.NavigateBack -> onSessionRemoved()
             }
         }
@@ -497,9 +507,9 @@ private fun WelcomeContent(
 ) {
     val suggestions = remember {
         listOf(
+            "帮我在美团点一杯咖啡",
             "帮我制定一个本周学习计划",
             "用简单的语言解释一下 Kotlin 协程",
-            "写一段 Python 脚本批量重命名文件",
             "把这段话润色得更简洁专业",
         )
     }
@@ -560,7 +570,9 @@ private fun SessionTimeline(
     }
     var hasNewContent by remember { mutableStateOf(false) }
     val lastMessage = state.messages.lastOrNull()
-    val contentLength = lastMessage?.let { it.plainText.length + it.reasoningText.length } ?: 0
+    val contentLength = lastMessage?.let {
+        it.plainText.length + it.reasoningText.length + it.blocks.size * 64
+    } ?: 0
 
     LaunchedEffect(state.messages.size, contentLength, state.isBusy) {
         if (state.messages.isNotEmpty()) {
@@ -680,9 +692,18 @@ private fun AssistantMessage(
     val isStreaming = message.status == MessageStatus.PENDING || message.status == MessageStatus.STREAMING
     val hasContent = message.plainText.isNotBlank()
     val hasReasoning = message.reasoningText.isNotBlank()
+    val hasOperations = message.blocks.isNotEmpty()
     var reasoningExpanded by remember { mutableStateOf(true) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        if (hasOperations) {
+            OperationBlocks(
+                blocks = message.blocks,
+                onIntent = onIntent,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         if (hasReasoning) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -735,7 +756,7 @@ private fun AssistantMessage(
         }
 
         when {
-            isStreaming && !hasContent && !hasReasoning -> {
+            isStreaming && !hasContent && !hasReasoning && !hasOperations -> {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -750,7 +771,7 @@ private fun AssistantMessage(
                 }
             }
 
-            message.status == MessageStatus.STOPPED && !hasContent && !hasReasoning -> {
+            message.status == MessageStatus.STOPPED && !hasContent && !hasReasoning && !hasOperations -> {
                 Text(
                     text = "已停止生成",
                     style = MaterialTheme.typography.bodySmall,
@@ -1009,9 +1030,7 @@ private fun ComposerBar(
                 busy != null -> if (busy.stopping) "正在停止生成…" else "正在生成回答，可继续编辑草稿"
                 !enabled -> "会话加载中…"
                 composer.disabledReason == SendDisabledReason.MODEL_NOT_CONFIGURED -> "尚未配置模型，配置后即可发送"
-                composer.disabledReason == SendDisabledReason.EMPTY -> {
-                    if (composer.isEditing) "修改内容后发送" else "输入内容后发送"
-                }
+                composer.disabledReason == SendDisabledReason.EMPTY && composer.isEditing -> "修改内容后发送"
                 else -> null
             }
             if (hint != null) {
@@ -1053,4 +1072,182 @@ private fun RenameDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+@Composable
+private fun OperationBlocks(
+    blocks: List<MessageBlockUi>,
+    onIntent: (SessionIntent) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        blocks.forEach { block ->
+            when (block) {
+                is MessageBlockUi.TaskCard -> TaskCardView(block.data)
+                is MessageBlockUi.OperationStep -> OperationStepView(block.data)
+                is MessageBlockUi.Confirmation -> ConfirmationView(block.data, onIntent)
+                is MessageBlockUi.Handoff -> HandoffView(block.data, onIntent)
+                is MessageBlockUi.Text -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskCardView(card: ContentBlock.TaskCard) {
+    val statusText = when (card.status) {
+        com.androidclaw.agent.core.model.TaskCardStatus.RUNNING -> "执行中"
+        com.androidclaw.agent.core.model.TaskCardStatus.WAITING_USER -> "等待你"
+        com.androidclaw.agent.core.model.TaskCardStatus.COMPLETED -> "已完成"
+        com.androidclaw.agent.core.model.TaskCardStatus.PARTIAL -> "部分完成"
+        com.androidclaw.agent.core.model.TaskCardStatus.STOPPED -> "已停止"
+        com.androidclaw.agent.core.model.TaskCardStatus.FAILED -> "失败"
+    }
+    ElevatedCard(
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "任务 · $statusText",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (card.stepCount > 0) {
+                    Text(
+                        text = "${card.stepCount} 步",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(text = card.goal, style = MaterialTheme.typography.bodyMedium)
+            card.appName?.let { app ->
+                Text(
+                    text = "应用：$app",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OperationStepView(step: ContentBlock.OperationStep) {
+    val icon = when (step.status) {
+        com.androidclaw.agent.core.model.StepStatus.DONE -> Icons.Default.KeyboardArrowUp
+        com.androidclaw.agent.core.model.StepStatus.FAILED -> Icons.Default.ErrorOutline
+        else -> Icons.Default.KeyboardArrowDown
+    }
+    val tint = if (step.status == com.androidclaw.agent.core.model.StepStatus.FAILED) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = step.title, style = MaterialTheme.typography.bodySmall)
+            val detail = buildList {
+                step.detail?.takeIf { it.isNotBlank() }?.let { add(it) }
+                step.layer?.let { add("层级：$it") }
+                step.durationMs?.let { add("${it}ms") }
+            }.joinToString(" · ")
+            if (detail.isNotBlank()) {
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmationView(
+    confirmation: ContentBlock.Confirmation,
+    onIntent: (SessionIntent) -> Unit,
+) {
+    val pending = confirmation.status == com.androidclaw.agent.core.model.ConfirmStatus.PENDING
+    Surface(
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Text(
+                text = "${confirmation.title} · ${confirmation.riskLevel}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(text = confirmation.description, style = MaterialTheme.typography.bodyMedium)
+            if (pending) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = {
+                        onIntent(SessionIntent.ResolveConfirmation(confirmation.id, false))
+                    }) { Text("取消") }
+                    TextButton(onClick = {
+                        onIntent(SessionIntent.ResolveConfirmation(confirmation.id, true))
+                    }) { Text("允许一次") }
+                }
+            } else {
+                Text(
+                    text = when (confirmation.status) {
+                        com.androidclaw.agent.core.model.ConfirmStatus.APPROVED -> "已允许"
+                        com.androidclaw.agent.core.model.ConfirmStatus.TIMEOUT -> "已超时，视为拒绝"
+                        else -> "已取消"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandoffView(
+    handoff: ContentBlock.Handoff,
+    onIntent: (SessionIntent) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(text = handoff.message, style = MaterialTheme.typography.bodySmall)
+            }
+            if (handoff.action == com.androidclaw.agent.core.model.HandoffAction.OPEN_ACCESSIBILITY_SETTINGS) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { onIntent(SessionIntent.OpenAccessibilitySettings) }) {
+                        Text("去开启无障碍服务")
+                    }
+                }
+            }
+        }
+    }
 }

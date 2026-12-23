@@ -7,6 +7,12 @@ interface DeviceBridge {
     suspend fun snapshot(): ScreenSnapshot
     suspend fun execute(action: UiAction): ActionResult
     suspend fun awaitChange(timeoutMs: Long): Boolean
+
+    /** 显式启动目标应用（免用户手动打开）。 */
+    suspend fun launchPackage(packageName: String): Boolean = false
+
+    /** 等待目标应用进入前台并就绪。 */
+    suspend fun awaitPackage(packageName: String, timeoutMs: Long): Boolean = false
 }
 
 fun interface DeviceBridgeProvider {
