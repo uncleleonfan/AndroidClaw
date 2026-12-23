@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_service_label">AndroidClaw 设备执行</string>
+    <string name="a11y_service_desc">允许 AndroidClaw 读取屏幕控件树并执行点击、输入与滑动，用于完成你明确发起的任务。屏幕内容默认不离开本机。</string>
+    <string name="execution_notification_channel">设备执行</string>
+    <string name="execution_notification_title">AndroidClaw 正在执行</string>
+</resources>
