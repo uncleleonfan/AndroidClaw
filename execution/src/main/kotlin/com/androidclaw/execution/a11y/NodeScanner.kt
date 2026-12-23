@@ -7,14 +7,21 @@ import com.androidclaw.execution.api.ScreenSnapshot
 import com.androidclaw.execution.api.UiNode
 import java.security.MessageDigest
 
-/** 抓取无障碍树并精简：脱敏、视口过滤、Top-N 截断、稳定短 ref。 */
+/**
+ * 抓取无障碍树并精简：脱敏、视口过滤、去重、稳定短 ref。
+ * 只保留有文案或可交互/可滚动的节点，避免无文本布局容器挤占节点上限；保持文档顺序便于模型理解列表。
+ */
 class NodeScanner(
     private val maxTextLength: Int = 200,
-    private val maxNodes: Int = 80,
+    private val maxNodes: Int = DEFAULT_MAX_NODES,
 ) {
-    fun scan(rootInfo: AccessibilityNodeInfo?, packageName: String?): ScreenSnapshot {
+    fun scan(rootInfo: AccessibilityNodeInfo?, packageName: String?): ScreenSnapshot =
+        scan(listOfNotNull(rootInfo), packageName)
+
+    /** 合并多个窗口的根节点（WebView/嵌入弹层等可能位于非 active window）。 */
+    fun scan(roots: List<AccessibilityNodeInfo>, packageName: String?): ScreenSnapshot {
         val packageNameValue = packageName.orEmpty()
-        if (rootInfo == null) {
+        if (roots.isEmpty()) {
             return ScreenSnapshot(packageNameValue, null, null, "", System.currentTimeMillis())
         }
 
@@ -23,14 +30,14 @@ class NodeScanner(
         val screenHeight = displayMetrics.heightPixels
 
         val candidates = mutableListOf<UiNode>()
-        walk(rootInfo, candidates, screenWidth, screenHeight, depth = 0)
+        val seen = HashSet<String>()
+        roots.forEach { root ->
+            walk(root, candidates, seen, screenWidth, screenHeight, depth = 0)
+        }
 
         val selected = candidates
-            .asSequence()
-            .sortedByDescending { score(it) }
             .take(maxNodes)
             .mapIndexed { index, node -> node.copy(ref = "n${index + 1}") }
-            .toList()
 
         val syntheticRoot = UiNode(
             ref = "root",
@@ -43,12 +50,14 @@ class NodeScanner(
             root = syntheticRoot,
             treeHash = hash(selected),
             timestamp = System.currentTimeMillis(),
+            truncated = candidates.size > maxNodes,
         )
     }
 
     private fun walk(
         info: AccessibilityNodeInfo,
         out: MutableList<UiNode>,
+        seen: MutableSet<String>,
         screenWidth: Int,
         screenHeight: Int,
         depth: Int,
@@ -67,34 +76,35 @@ class NodeScanner(
         val clickable = info.isClickable
         val editable = info.isEditable
         val scrollable = info.isScrollable
-        val important = info.isImportantForAccessibility
+        val hasLabel = text != null || contentDesc != null || hint != null
+        val hasBounds = rect.width() > 0 && rect.height() > 0
 
-        if (inViewport && (important || clickable || editable || scrollable ||
-                text != null || contentDesc != null || hint != null)
-        ) {
-            out += UiNode(
-                ref = "",
-                text = text,
-                contentDesc = contentDesc,
-                hint = hint,
-                viewId = viewId,
-                className = className,
-                bounds = Bounds(rect.left, rect.top, rect.right, rect.bottom),
-                clickable = clickable,
-                editable = editable,
-                scrollable = scrollable,
-                important = important,
-            )
+        if (inViewport && hasBounds && (hasLabel || clickable || editable || scrollable)) {
+            val key = listOf(
+                className, viewId.orEmpty(), text.orEmpty(), contentDesc.orEmpty(),
+                rect.left.toString(), rect.top.toString(), rect.right.toString(), rect.bottom.toString(),
+            ).joinToString("|")
+            if (seen.add(key)) {
+                out += UiNode(
+                    ref = "",
+                    text = text,
+                    contentDesc = contentDesc,
+                    hint = hint,
+                    viewId = viewId,
+                    className = className,
+                    bounds = Bounds(rect.left, rect.top, rect.right, rect.bottom),
+                    clickable = clickable,
+                    editable = editable,
+                    scrollable = scrollable,
+                    important = info.isImportantForAccessibility,
+                )
+            }
         }
 
         val childCount = info.childCount
         for (index in 0 until childCount) {
             val child = info.getChild(index) ?: continue
-            try {
-                walk(child, out, screenWidth, screenHeight, depth + 1)
-            } finally {
-                child.recycle()
-            }
+            walk(child, out, seen, screenWidth, screenHeight, depth + 1)
         }
     }
 
@@ -117,14 +127,6 @@ class NodeScanner(
             (inputType and android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD) != 0
     }
 
-    private fun score(node: UiNode): Long {
-        var value = node.bounds.area.coerceAtLeast(1)
-        if (node.isInteractive) value *= 3
-        if (node.editable) value *= 4
-        if (node.label.isNotBlank()) value *= 2
-        return value
-    }
-
     private fun hash(nodes: List<UiNode>): String {
         val source = nodes.joinToString("\n") { node ->
             listOf(node.ref, node.className, node.viewId.orEmpty(), node.label,
@@ -134,7 +136,8 @@ class NodeScanner(
         return digest.joinToString("") { "%02x".format(it) }.take(16)
     }
 
-    private companion object {
-        const val MAX_DEPTH = 32
+    companion object {
+        const val DEFAULT_MAX_NODES = 160
+        private const val MAX_DEPTH = 64
     }
 }

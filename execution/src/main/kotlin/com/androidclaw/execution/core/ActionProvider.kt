@@ -1,5 +1,7 @@
 package com.androidclaw.execution.core
 
+import com.androidclaw.agent.core.log.OperationLog
+import com.androidclaw.agent.core.log.OperationLogLevel
 import com.androidclaw.agent.core.model.ModelRole
 import com.androidclaw.agent.core.port.ChatModelGateway
 import com.androidclaw.agent.core.port.TextCompletionRequest
@@ -21,7 +23,7 @@ class ActionDecisionException(message: String) : Exception(message)
 class ModelActionProvider(
     private val gateway: ChatModelGateway,
     private val parser: ActionParser = ActionParser(),
-    private val maxOutputTokens: Int = 256,
+    private val maxOutputTokens: Int = 512,
 ) : ActionProvider {
 
     override suspend fun nextAction(
@@ -42,8 +44,30 @@ class ModelActionProvider(
                 ),
             )
             when (val parsed = parser.parse(completion.text)) {
-                is ParseResult.Ok -> return parsed.action
-                is ParseResult.Error -> lastError = parsed.reason
+                is ParseResult.Ok -> {
+                    val (title, detail) = StepTitles.describe(parsed.action, summary)
+                    OperationLog.model(
+                        title = "模型动作决策：$title",
+                        level = OperationLogLevel.SUCCESS,
+                        detail = buildString {
+                            appendLine("动作：${parsed.action}")
+                            if (!detail.isNullOrBlank()) appendLine("目标：$detail")
+                            if (!parsed.thought.isNullOrBlank()) appendLine("思考：${parsed.thought}")
+                            appendLine("原始返回：")
+                            append(completion.text)
+                        },
+                    )
+                    return parsed.action
+                }
+
+                is ParseResult.Error -> {
+                    OperationLog.model(
+                        title = "模型动作解析失败（第 ${attempt + 1} 次）",
+                        level = OperationLogLevel.WARN,
+                        detail = "原因：${parsed.reason}\n原始返回：\n${completion.text}",
+                    )
+                    lastError = parsed.reason
+                }
             }
         }
         throw ActionDecisionException("模型动作解析失败（已重试 1 次）：$lastError")
@@ -83,7 +107,7 @@ The task goal may be in Chinese or English; always respond with a single JSON ac
 可用 action 与字段：
 - click / long_click：{"action":"click","ref":"n12"}，也可用 viewId、coords:[x,y] 或 target 文本
 - input：{"action":"input","ref":"n5","text":"要输入的文字"}
-- scroll：{"action":"scroll","direction":"up|down|left|right","distance":1.0}
+- scroll：{"action":"scroll","direction":"down","distance":1.0}，方向表示页面内容滚动方向（down=向下查看更下方内容），可选 ref 指定滚动容器
 - swipe：{"action":"swipe","coords":[x1,y1,x2,y2]}
 - back / home：{"action":"back"} 或 {"action":"home"}
 - wait：{"action":"wait","timeoutMs":500}

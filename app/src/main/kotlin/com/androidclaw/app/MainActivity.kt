@@ -32,6 +32,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.androidclaw.agent.core.model.SessionId
+import com.androidclaw.app.log.OperationLogScreen
 import com.androidclaw.app.settings.ModelSettingsScreen
 import com.androidclaw.app.ui.theme.AndroidClawTheme
 import com.androidclaw.feature.session.SessionListViewModel
@@ -108,6 +109,10 @@ private fun AppNavContent(container: AppContainer) {
                         closeDrawer()
                         navController.navigate(ROUTE_SETTINGS)
                     },
+                    onOpenLogs = {
+                        closeDrawer()
+                        navController.navigate(ROUTE_LOGS)
+                    },
                     onSessionRemoved = { id ->
                         if (id.value == currentSessionId) startNewSession()
                     },
@@ -136,6 +141,7 @@ private fun AppNavContent(container: AppContainer) {
                     viewModel = sessionViewModel,
                     onOpenDrawer = openDrawer,
                     onOpenModelSettings = { navController.navigate(ROUTE_SETTINGS) },
+                    onOpenLogs = { navController.navigate(ROUTE_LOGS) },
                     onSessionRemoved = startNewSession,
                 )
             }
@@ -145,6 +151,9 @@ private fun AppNavContent(container: AppContainer) {
                     onBack = { navController.popBackStack() },
                 )
             }
+            composable(ROUTE_LOGS) {
+                OperationLogScreen(onBack = { navController.popBackStack() })
+            }
             }
         }
     }
@@ -152,6 +161,7 @@ private fun AppNavContent(container: AppContainer) {
 
 private const val ROUTE_CHAT = "chat"
 private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_LOGS = "logs"
 
 private fun pageScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 

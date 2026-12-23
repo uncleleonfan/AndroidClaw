@@ -50,6 +50,40 @@ class RiskPolicyEngineTest {
     }
 
     @Test
+    fun inputTextContentContainingOrderKeywordIsAllowed() {
+        val assessment = RiskPolicyEngine.assess(
+            action = UiAction.InputText(Target.ByRef("n2"), "帮我看看下单流程"),
+            targetLabel = "搜索框",
+            appName = "淘宝",
+            targetRole = "Input",
+        )
+        assertEquals(RiskDecision.AUTO, assessment.decision)
+    }
+
+    @Test
+    fun clickingInputWithOrderKeywordLabelIsAllowed() {
+        val assessment = RiskPolicyEngine.assess(
+            action = UiAction.Click(Target.ByRef("n2")),
+            targetLabel = "搜索下单",
+            appName = "淘宝",
+            targetRole = "Input",
+        )
+        assertEquals(RiskDecision.AUTO, assessment.decision)
+    }
+
+    @Test
+    fun passwordInputIsStillForbidden() {
+        val assessment = RiskPolicyEngine.assess(
+            action = UiAction.InputText(Target.ByRef("n3"), "123456"),
+            targetLabel = "支付密码",
+            appName = "支付宝",
+            targetRole = "Input",
+        )
+        assertEquals(RiskDecision.FORBID, assessment.decision)
+        assertEquals(OperationRiskLevel.L3, assessment.riskLevel)
+    }
+
+    @Test
     fun loginScreenForcesHandoff() {
         val assessment = RiskPolicyEngine.assess(
             action = UiAction.Click(Target.ByRef("n1")),

@@ -8,6 +8,8 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import com.androidclaw.agent.core.log.OperationLog
+import com.androidclaw.agent.core.log.OperationLogLevel
 import com.androidclaw.execution.api.ActionResult
 import com.androidclaw.execution.api.Direction
 import com.androidclaw.execution.api.ExecutionLayer
@@ -45,15 +47,27 @@ class GestureExecutor(
                 is UiAction.Done -> "任务完成：${action.summary}"
                 is UiAction.Fail -> "任务失败：${action.reason}"
             }
-            ActionResult(
+            val result = ActionResult(
                 success = true,
                 layer = ExecutionLayer.TREE,
                 evidence = evidence,
                 snapshot = screen,
                 durationMs = System.currentTimeMillis() - startedAt,
             )
+            OperationLog.a11y(
+                title = "无障碍手势成功：${action.javaClass.simpleName}",
+                level = OperationLogLevel.SUCCESS,
+                detail = "动作：$action\n执行详情：$evidence\n耗时：${result.durationMs}ms\n前台包名：${screen.packageName}",
+            )
+            result
         } catch (t: Throwable) {
-            ActionResult.failure(t.message ?: t.javaClass.simpleName, System.currentTimeMillis() - startedAt)
+            val result = ActionResult.failure(t.message ?: t.javaClass.simpleName, System.currentTimeMillis() - startedAt)
+            OperationLog.a11y(
+                title = "无障碍手势失败：${action.javaClass.simpleName}",
+                level = OperationLogLevel.ERROR,
+                detail = "动作：$action\n原因：${t.message ?: t.javaClass.simpleName}\n耗时：${result.durationMs}ms\n前台包名：${screen.packageName}",
+            )
+            result
         }
     }
 
@@ -116,31 +130,65 @@ class GestureExecutor(
         screen: ScreenSnapshot,
         action: UiAction.Scroll,
     ): String {
-        val node = action.target?.let { resolve(it, screen) }
-        val live = node?.let { findLiveNode(service, it) }
+        val requested = action.target?.let { resolve(it, screen) }
+        val container = requested ?: screen.flatten()
+            .filter { it.ref != "root" && it.scrollable && it.bounds.width > 0 && it.bounds.height > 0 }
+            .maxByOrNull { it.bounds.area }
+        val live = container?.let { findLiveNode(service, it) }
         if (live != null && live.isScrollable) {
             val nodeAction = when (action.direction) {
                 Direction.DOWN, Direction.RIGHT -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                 Direction.UP, Direction.LEFT -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             }
-            if (live.performAction(nodeAction)) return "滚动节点 ${node?.ref} ${action.direction}"
+            if (live.performAction(nodeAction)) return "滚动节点 ${container?.ref} ${action.direction}"
         }
-        val (cx, cy) = centerOf(node?.bounds ?: liveBounds(live), screen)
+        val metrics = android.content.res.Resources.getSystem().displayMetrics
+        val screenWidth = metrics.widthPixels
+        val screenHeight = metrics.heightPixels
+        val bounds = container?.bounds
+        val centerX = bounds?.centerX ?: (screenWidth / 2)
+        val centerY = bounds?.centerY ?: (screenHeight / 2)
         val distance = action.distance.coerceIn(0.2f, 2f)
-        val (dx, dy) = when (action.direction) {
-            Direction.UP -> 0f to -400f * distance
-            Direction.DOWN -> 0f to 400f * distance
-            Direction.LEFT -> -400f * distance to 0f
-            Direction.RIGHT -> 400f * distance to 0f
+        val horizontal = action.direction == Direction.LEFT || action.direction == Direction.RIGHT
+        val span = ((if (horizontal) bounds?.width else bounds?.height)
+            ?.takeIf { it > 0 } ?: (if (horizontal) screenWidth else screenHeight)).toFloat()
+        val travel = (span * 0.5f * distance).coerceIn(1f, span * 0.7f)
+        val half = (travel / 2).toInt().coerceAtLeast(1)
+        var fromX = centerX
+        var fromY = centerY
+        var toX = centerX
+        var toY = centerY
+        // direction 表示页面内容滚动方向：「向下」看下方内容 → 手指向上滑。
+        when (action.direction) {
+            Direction.DOWN -> {
+                fromY = centerY + half
+                toY = centerY - half
+            }
+            Direction.UP -> {
+                fromY = centerY - half
+                toY = centerY + half
+            }
+            Direction.RIGHT -> {
+                fromX = centerX + half
+                toX = centerX - half
+            }
+            Direction.LEFT -> {
+                fromX = centerX - half
+                toX = centerX + half
+            }
         }
         val dispatched = dispatchStroke(
             service,
-            cx.toInt(), cy.toInt(),
-            (cx + dx).toInt(), (cy + dy).toInt(),
+            fromX.coerceIn(0, screenWidth - 1), fromY.coerceIn(0, screenHeight - 1),
+            toX.coerceIn(0, screenWidth - 1), toY.coerceIn(0, screenHeight - 1),
             (300 + 150 * distance).toLong(),
         )
         if (!dispatched) throw IllegalStateException("滚动手势注入失败")
-        return "滚动 ${action.direction}"
+        return if (container != null) {
+            "滚动 ${container.ref} ${action.direction}"
+        } else {
+            "滚动 ${action.direction}"
+        }
     }
 
     private fun swipe(
@@ -148,17 +196,19 @@ class GestureExecutor(
         screen: ScreenSnapshot,
         action: UiAction.Swipe,
     ): String {
-        val from = resolve(action.from, screen) ?: throw IllegalStateException("未找到起点")
-        val to = resolve(action.to, screen) ?: throw IllegalStateException("未找到终点")
-        val dispatched = dispatchStroke(
-            service,
-            from.bounds.centerX, from.bounds.centerY,
-            to.bounds.centerX, to.bounds.centerY,
-            400L,
-        )
+        val (fromX, fromY) = resolvePoint("起点", action.from, screen)
+        val (toX, toY) = resolvePoint("终点", action.to, screen)
+        val dispatched = dispatchStroke(service, fromX, fromY, toX, toY, 400L)
         if (!dispatched) throw IllegalStateException("滑动手势注入失败")
-        return "滑动 ${from.ref} → ${to.ref}"
+        return "滑动 ($fromX,$fromY) → ($toX,$toY)"
     }
+
+    private fun resolvePoint(name: String, target: Target, screen: ScreenSnapshot): Pair<Int, Int> =
+        when (target) {
+            is Target.ByCoords -> target.x to target.y
+            else -> resolve(target, screen)?.bounds?.let { it.centerX to it.centerY }
+                ?: throw IllegalStateException("未找到${name}：$target")
+        }
 
     private fun key(service: AccessibilityService, action: UiAction.Key): String = when (action.key) {
         com.androidclaw.execution.api.SystemKey.BACK -> {
@@ -182,18 +232,41 @@ class GestureExecutor(
         }
 
     private fun findLiveNode(service: AccessibilityService, node: UiNode): AccessibilityNodeInfo? {
-        val root = service.rootInActiveWindow ?: return null
+        val roots = serviceRoots(service)
+        if (roots.isEmpty()) return null
         node.viewId?.let { viewId ->
-            runCatching { root.findAccessibilityNodeInfosByViewId(viewId).firstOrNull() }
-                .getOrNull()
-                ?.let { return it }
+            roots.forEach { root ->
+                runCatching { root.findAccessibilityNodeInfosByViewId(viewId).firstOrNull() }
+                    .getOrNull()
+                    ?.let { return it }
+            }
         }
         if (node.label.isNotBlank()) {
-            runCatching { root.findAccessibilityNodeInfosByText(node.label).firstOrNull() }
-                .getOrNull()
-                ?.let { return it }
+            roots.forEach { root ->
+                runCatching { root.findAccessibilityNodeInfosByText(node.label).firstOrNull() }
+                    .getOrNull()
+                    ?.let { return it }
+            }
         }
-        return findByBounds(root, node.bounds)
+        roots.forEach { root ->
+            findByBounds(root, node.bounds)?.let { return it }
+        }
+        return null
+    }
+
+    private fun serviceRoots(service: AccessibilityService): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        val active = service.rootInActiveWindow
+        if (active != null) roots += active
+        val activePackage = active?.packageName?.toString()
+        runCatching { service.windows }.getOrNull().orEmpty().forEach { window ->
+            val root = window.root ?: return@forEach
+            if (active != null && root.windowId == active.windowId) return@forEach
+            val pkg = root.packageName?.toString()
+            if (activePackage != null && pkg != null && pkg != activePackage) return@forEach
+            roots += root
+        }
+        return roots
     }
 
     private fun findByBounds(root: AccessibilityNodeInfo, bounds: com.androidclaw.execution.api.Bounds): AccessibilityNodeInfo? {
@@ -208,34 +281,6 @@ class GestureExecutor(
             if (found != null) return found
         }
         return null
-    }
-
-    private fun liveBounds(live: AccessibilityNodeInfo?): com.androidclaw.execution.api.Bounds? {
-        if (live == null) return null
-        val rect = Rect()
-        live.getBoundsInScreen(rect)
-        return com.androidclaw.execution.api.Bounds(rect.left, rect.top, rect.right, rect.bottom)
-    }
-
-    private fun screenCenter(screen: ScreenSnapshot): Pair<Float, Float> {
-        val bounds = screen.flatten().filter { it.ref != "root" }
-            .map { it.bounds }
-        if (bounds.isEmpty()) return 0.5f to 0.5f
-        val left = bounds.minOf { it.left }.toFloat()
-        val right = bounds.maxOf { it.right }.toFloat()
-        val top = bounds.minOf { it.top }.toFloat()
-        val bottom = bounds.maxOf { it.bottom }.toFloat()
-        return (left + right) / 2 to (top + bottom) / 2
-    }
-
-    private fun centerOf(
-        bounds: com.androidclaw.execution.api.Bounds?,
-        screen: ScreenSnapshot,
-    ): Pair<Float, Float> {
-        if (bounds != null && bounds.width > 0 && bounds.height > 0) {
-            return bounds.centerX.toFloat() to bounds.centerY.toFloat()
-        }
-        return screenCenter(screen)
     }
 
     private fun dispatchStroke(

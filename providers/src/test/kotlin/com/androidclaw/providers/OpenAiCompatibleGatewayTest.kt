@@ -284,6 +284,28 @@ class OpenAiCompatibleGatewayTest {
     }
 
     @Test
+    fun completeTextDisablesThinkingForDoubaoToProtectShortBudget() = runBlocking {
+        store.config = store.config!!.copy(
+            provider = ModelProviderKind.DOUBAO,
+            baseUrl = server.url("/api/v3").toString().trimEnd('/'),
+            chatModelId = "doubao-seed-2-2-turbo-261215",
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"点咖啡\"},\"finish_reason\":\"stop\"}]}"),
+        )
+        val result = gateway.completeText(
+            ModelRole.SUMMARY,
+            TextCompletionRequest(systemPrompt = "Give a title", userPrompt = "帮我在美团点一杯咖啡", maxOutputTokens = 48),
+        )
+        assertEquals("点咖啡", result.text)
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains("\"thinking\":{\"type\":\"disabled\"}"))
+        assertFalse(body.contains("reasoning_effort"))
+    }
+
+    @Test
     fun readinessReflectsConfigurationProblemsAndSessionOverride() = runBlocking {
         val base = store.config!!
         store.config = null

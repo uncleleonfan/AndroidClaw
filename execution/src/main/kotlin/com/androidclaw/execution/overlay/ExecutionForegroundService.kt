@@ -9,11 +9,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import com.androidclaw.execution.R
 import com.androidclaw.execution.api.TaskControl
 
-/** 常驻通知：显示执行进度并提供急停；急停落到应用级会话运行时的取消信号。 */
+/** 常驻通知：显示执行进度并提供急停；执行期间持有屏幕唤醒锁，避免操作其他 App 时息屏。 */
 class ExecutionForegroundService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -23,23 +26,55 @@ class ExecutionForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                acquireWakeLock()
                 startForeground(NOTIFICATION_ID, buildNotification("准备执行", 0))
             }
             ACTION_UPDATE -> {
                 val step = intent.getIntExtra(EXTRA_STEP, 0)
                 val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "正在执行"
+                acquireWakeLock()
                 notify(message, step)
             }
             ACTION_STOP -> {
                 controlProvider?.invoke()?.cancel()
+                releaseWakeLock()
                 stopSelf()
             }
-            else -> stopSelf()
+            else -> {
+                releaseWakeLock()
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val power = getSystemService(PowerManager::class.java) ?: return
+        runCatching {
+            @Suppress("DEPRECATION")
+            val lock = power.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                "androidclaw:execution",
+            )
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wakeLock = lock
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        wakeLock = null
+        runCatching { if (lock.isHeld) lock.release() }
+    }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

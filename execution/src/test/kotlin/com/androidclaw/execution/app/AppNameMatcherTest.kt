@@ -38,8 +38,17 @@ class AppNameMatcherTest {
     }
 
     @Test
-    fun missingAppNameReturnsAmbiguousForConversationClarification() {
-        val result = matcher.resolve("帮我点一杯咖啡", installed)
+    fun missingAppNameReturnsAmbiguousWithInstalledCandidates() {
+        val result = matcher.resolve("order a cup of coffee", installed)
+        assertTrue(result is AppResolution.Ambiguous)
+        val names = (result as AppResolution.Ambiguous).candidates.map { it.appName }
+        assertTrue(names.isNotEmpty())
+        assertTrue(names.contains("美团"))
+    }
+
+    @Test
+    fun blankUtteranceKeepsEmptyCandidates() {
+        val result = matcher.resolve("  ", installed)
         assertTrue(result is AppResolution.Ambiguous)
         assertTrue((result as AppResolution.Ambiguous).candidates.isEmpty())
     }

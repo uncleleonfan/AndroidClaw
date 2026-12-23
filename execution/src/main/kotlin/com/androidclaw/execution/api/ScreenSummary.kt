@@ -41,7 +41,7 @@ data class ScreenSummary(
                 hasDialog = nodes.any { it.className.contains("Dialog", ignoreCase = true) },
                 hasInput = nodes.any { it.editable },
                 layer = ExecutionLayer.TREE,
-                truncated = nodes.size >= 80,
+                truncated = snapshot.truncated,
             )
         }
     }

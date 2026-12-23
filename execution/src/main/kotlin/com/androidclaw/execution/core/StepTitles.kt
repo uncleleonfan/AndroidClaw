@@ -16,6 +16,12 @@ object StepTitles {
         null -> null
     }
 
+    fun roleFor(target: Target?, summary: ScreenSummary): String? = when (target) {
+        is Target.ByRef -> summary.elements.firstOrNull { it.ref == target.ref }?.role
+        is Target.ByText -> summary.elements.firstOrNull { it.label == target.text }?.role
+        else -> null
+    }
+
     fun describe(action: UiAction, summary: ScreenSummary): Pair<String, String?> {
         val label = labelFor(targetOf(action), summary)
         return when (action) {

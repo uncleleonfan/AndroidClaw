@@ -2,6 +2,8 @@
 
 package com.androidclaw.agent.core.engine
 
+import com.androidclaw.agent.core.log.OperationLog
+import com.androidclaw.agent.core.log.OperationLogLevel
 import com.androidclaw.agent.core.model.Clock
 import com.androidclaw.agent.core.model.ConfirmStatus
 import com.androidclaw.agent.core.model.ContentBlock
@@ -241,6 +243,11 @@ class ConversationRuntime(
         var pendingConfirmationId: String? = null
         var finalized = false
         _taskProgress.value = TaskProgress(running = true, message = "准备执行")
+        OperationLog.task(
+            "设备任务启动",
+            detail = "runId=${spec.runId.value}\n目标：${task.goal}\n应用：${task.appName ?: "待解析"}, 包名：${task.packageName ?: "待解析"}" +
+                (task.resumeNote?.let { "\n续接说明：$it" } ?: ""),
+        )
 
         fun updateCard(transform: (ContentBlock.TaskCard) -> ContentBlock.TaskCard) {
             val index = blocks.indexOfFirst { it is ContentBlock.TaskCard && it.id == cardId }
@@ -308,6 +315,15 @@ class ConversationRuntime(
             )
             updateCard { it.copy(stepCount = stepIndex) }
             _taskProgress.value = TaskProgress(running = true, stepIndex = stepIndex, message = title)
+            OperationLog.task(
+                "写入操作步骤 · 第 $stepIndex 步",
+                detail = listOfNotNull(
+                    title,
+                    detail,
+                    layer?.let { "层级=$it" },
+                    durationMs?.let { "耗时=${it}ms" },
+                ).joinToString(" | "),
+            )
             checkpoint(RunStatus.STREAMING)
         }
 
@@ -328,6 +344,11 @@ class ConversationRuntime(
             )
             updateCard { it.copy(status = cardStatus, finishedAt = clock.now(), summary = message) }
             if (suspendTask != null) suspendedTasks[spec.sessionId] = suspendTask
+            OperationLog.task(
+                title = "任务挂起等待用户 · ${reason.name}",
+                level = OperationLogLevel.WARN,
+                detail = "卡片状态=$cardStatus, 可续接=${suspendTask != null}\n$message",
+            )
             checkpoint(RunStatus.STREAMING)
         }
 
@@ -351,6 +372,11 @@ class ConversationRuntime(
                 val deferred = CompletableDeferred<ConfirmationDecision>()
                 pendingConfirmations[id] = deferred
                 pendingConfirmationId = id
+                OperationLog.task(
+                    title = "请求用户确认 · ${riskLevel}",
+                    level = OperationLogLevel.WARN,
+                    detail = "$title：$description",
+                )
                 blocks += ContentBlock.Confirmation(
                     id = id,
                     title = title,
@@ -363,6 +389,11 @@ class ConversationRuntime(
                 checkpoint(RunStatus.STREAMING)
                 val decision = withTimeoutOrNull(CONFIRMATION_TIMEOUT_MS) { deferred.await() }
                     ?: ConfirmationDecision.TIMEOUT
+                OperationLog.task(
+                    title = "确认结果：${decision.name}",
+                    level = if (decision == ConfirmationDecision.APPROVED) OperationLogLevel.INFO else OperationLogLevel.WARN,
+                    detail = "$title：$description",
+                )
                 pendingConfirmations.remove(id)
                 pendingConfirmationId = null
                 val confirmStatus = when (decision) {
@@ -444,14 +475,32 @@ class ConversationRuntime(
                         matchedBy = com.androidclaw.agent.core.port.MatchSource.CONTEXT,
                     )
                 } else {
-                    resolver.resolve(task.goal, ResolutionContext(recentAppNames = emptyList()))
+                    val primary = resolver.resolve(task.goal, ResolutionContext(recentAppNames = emptyList()))
+                    // 澄清挂起后用户回复的是 App 名称，优先按这条回复解析目标 App。
+                    if (primary is AppResolution.Ambiguous && !task.resumeNote.isNullOrBlank()) {
+                        OperationLog.task(
+                            "根据澄清回复重新解析应用",
+                            detail = "原话语：${task.goal}\n澄清回复：${task.resumeNote}",
+                        )
+                        when (val followUp = resolver.resolve(task.resumeNote, ResolutionContext(recentAppNames = emptyList()))) {
+                            is AppResolution.Resolved -> followUp
+                            else -> primary
+                        }
+                    } else {
+                        primary
+                    }
                 }
                 when (resolution) {
                     is AppResolution.Ambiguous -> {
                         val names = resolution.candidates.joinToString("、") { it.appName }
+                        val message = if (names.isBlank()) {
+                            "你想用哪个 App？请告诉我应用名称，我会继续执行。"
+                        } else {
+                            "你想用哪个 App？可选：$names。回复 App 名称即可继续。"
+                        }
                         handoff(
                             reason = HandoffReason.CLARIFICATION,
-                            message = "你想用哪个 App？可选：$names。回复 App 名称即可继续。",
+                            message = message,
                             suspendTask = task,
                         )
                         finalizeNow(RunStatus.COMPLETED, null)
@@ -524,6 +573,11 @@ class ConversationRuntime(
                                 if (outcome.summary.isNotBlank()) {
                                     blocks += ContentBlock.Text(outcome.summary)
                                 }
+                                OperationLog.task(
+                                    "设备任务完成",
+                                    level = OperationLogLevel.SUCCESS,
+                                    detail = outcome.summary,
+                                )
                                 updateCard {
                                     it.copy(
                                         status = TaskCardStatus.COMPLETED,
@@ -565,6 +619,7 @@ class ConversationRuntime(
                                     )
                                 }
                                 blocks += ContentBlock.Text(outcome.summary)
+                                OperationLog.task("设备任务已停止", level = OperationLogLevel.WARN, detail = outcome.summary)
                                 checkpoint(RunStatus.STREAMING)
                                 finalizeNow(RunStatus.STOPPED, null)
                             }
@@ -577,6 +632,7 @@ class ConversationRuntime(
                 runCatching {
                     updateCard { it.copy(status = TaskCardStatus.STOPPED, finishedAt = clock.now()) }
                     blocks += ContentBlock.Text("已停止执行")
+                    OperationLog.task("设备任务已取消", level = OperationLogLevel.WARN, detail = "runId=${spec.runId.value}")
                     finalizeNow(RunStatus.STOPPED, null)
                 }
             }
@@ -586,6 +642,11 @@ class ConversationRuntime(
         } catch (t: Throwable) {
             withContext(NonCancellable) {
                 runCatching {
+                    OperationLog.task(
+                        "设备任务异常终止",
+                        level = OperationLogLevel.ERROR,
+                        detail = "${t.javaClass.simpleName}: ${t.message ?: "执行异常"}",
+                    )
                     handoff(
                         reason = HandoffReason.EXECUTION_FAILED,
                         message = t.message ?: "执行异常",
@@ -837,6 +898,7 @@ class ConversationRuntime(
                 }
             }
         } catch (ce: CancellationException) {
+            OperationLog.task("对话生成已停止", level = OperationLogLevel.WARN, detail = "runId=${spec.runId.value}")
             withContext(NonCancellable) {
                 runCatching { finalizeNow(RunStatus.STOPPED, null) }
             }
@@ -844,10 +906,20 @@ class ConversationRuntime(
         } catch (_: RunSupersededException) {
             // run 在数据库侧已不活跃（被删除或恢复流程接管），这里只做运行时清理。
         } catch (e: ModelCallException) {
+            OperationLog.task(
+                title = "对话生成失败 · ${e.code}",
+                level = OperationLogLevel.ERROR,
+                detail = listOfNotNull(
+                    "httpStatus=${e.httpStatus}",
+                    "providerCode=${e.providerCode}",
+                    e.sanitizedMessage,
+                ).joinToString(", "),
+            )
             withContext(NonCancellable) {
                 runCatching { finalizeNow(RunStatus.FAILED, e.toGenerationError()) }
             }
         } catch (_: ContextOverflowException) {
+            OperationLog.task("对话上下文超限", level = OperationLogLevel.ERROR, detail = "runId=${spec.runId.value}")
             withContext(NonCancellable) {
                 runCatching {
                     finalizeNow(
@@ -861,6 +933,11 @@ class ConversationRuntime(
                 }
             }
         } catch (t: Throwable) {
+            OperationLog.task(
+                title = "对话生成异常",
+                level = OperationLogLevel.ERROR,
+                detail = "${t.javaClass.simpleName}: ${t.message}",
+            )
             withContext(NonCancellable) {
                 runCatching {
                     finalizeNow(

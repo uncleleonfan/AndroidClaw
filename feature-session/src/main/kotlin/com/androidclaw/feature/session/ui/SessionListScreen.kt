@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChatBubbleOutline
@@ -85,6 +86,7 @@ fun SessionDrawerRoute(
     onSessionSelected: (SessionId) -> Unit,
     onNewSession: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenLogs: () -> Unit,
     onSessionRemoved: (SessionId) -> Unit,
     onCloseDrawer: () -> Unit,
 ) {
@@ -106,6 +108,7 @@ fun SessionDrawerRoute(
         onSessionSelected = onSessionSelected,
         onNewSession = onNewSession,
         onOpenSettings = onOpenSettings,
+        onOpenLogs = onOpenLogs,
         onCloseDrawer = onCloseDrawer,
     )
 }
@@ -120,6 +123,7 @@ fun SessionDrawerContent(
     onSessionSelected: (SessionId) -> Unit,
     onNewSession: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenLogs: () -> Unit,
     onCloseDrawer: () -> Unit,
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
@@ -246,6 +250,13 @@ fun SessionDrawerContent(
                 }
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            NavigationDrawerItem(
+                label = { Text("操作日志") },
+                icon = { Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null) },
+                selected = false,
+                onClick = onOpenLogs,
+                modifier = Modifier.padding(horizontal = 8.dp),
+            )
             NavigationDrawerItem(
                 label = { Text("模型设置") },
                 icon = { Icon(Icons.Default.Settings, contentDescription = null) },

@@ -48,7 +48,7 @@ class ExecutionLoopTest {
             loopDetector = LoopDetector(),
             clock = clock,
             onStatus = {},
-            limits = ExecutionLoop.LoopLimits(maxConsecutiveFailures = 5),
+            limits = ExecutionLoop.LoopLimits(maxConsecutiveActionFailures = 5),
         )
         val result = loop.run("set clock to 6am", "com.android.deskclock")
 
@@ -78,7 +78,7 @@ class ExecutionLoopTest {
             loopDetector = LoopDetector(),
             clock = clock,
             onStatus = {},
-            limits = ExecutionLoop.LoopLimits(maxConsecutiveFailures = 5),
+            limits = ExecutionLoop.LoopLimits(maxConsecutiveActionFailures = 5),
         )
         val result = loop.run("set clock to 6am", "com.android.deskclock")
 
@@ -118,6 +118,102 @@ class ExecutionLoopTest {
         assertTrue(hintsSeen.any { it.any { hint -> hint.contains("界面无变化") || hint.contains("动作重复") } })
     }
 
+    @Test
+    fun completionCheckActionIsExecutedInsteadOfAborting() = runBlocking {
+        val executed = mutableListOf<UiAction>()
+        var calls = 0
+        val provider = object : ActionProvider {
+            override suspend fun nextAction(
+                goal: String,
+                summary: ScreenSummary,
+                recent: List<UiAction>,
+                hints: List<String>,
+            ): UiAction {
+                calls++
+                if (hints.any { it.contains("若目标") }) return UiAction.Click(Target.ByRef("n1"))
+                if (calls <= 5) throw ActionDecisionException("模型动作解析失败")
+                return UiAction.Done("咖啡已下单")
+            }
+        }
+        val loop = ExecutionLoop(
+            bridge = trackingBridge(executed),
+            actionProvider = provider,
+            loopDetector = LoopDetector(),
+            clock = clock,
+            onStatus = {},
+            limits = ExecutionLoop.LoopLimits(maxConsecutiveDecisionFailures = 5),
+        )
+        val result = loop.run("选好咖啡规格并点击选好了", "com.android.deskclock")
+
+        assertTrue(result.success)
+        assertEquals("咖啡已下单", result.message)
+        assertTrue(executed.any { it is UiAction.Click && it.target == Target.ByRef("n1") })
+    }
+
+    @Test
+    fun completionCheckActionAfterActionFailuresIsExecuted() = runBlocking {
+        val executed = mutableListOf<UiAction>()
+        var calls = 0
+        val provider = object : ActionProvider {
+            override suspend fun nextAction(
+                goal: String,
+                summary: ScreenSummary,
+                recent: List<UiAction>,
+                hints: List<String>,
+            ): UiAction {
+                calls++
+                if (hints.any { it.contains("若目标") }) return UiAction.Click(Target.ByRef("n2"))
+                return if (calls <= 5) UiAction.Click(Target.ByRef("n1")) else UiAction.Done("完成")
+            }
+        }
+        val bridge = trackingBridge(executed) { it is UiAction.Click && it.target == Target.ByRef("n1") }
+        val loop = ExecutionLoop(
+            bridge = bridge,
+            actionProvider = provider,
+            loopDetector = LoopDetector(),
+            clock = clock,
+            onStatus = {},
+            limits = ExecutionLoop.LoopLimits(maxConsecutiveActionFailures = 5),
+        )
+        val result = loop.run("goal", "com.android.deskclock")
+
+        assertTrue(result.success)
+        assertEquals("完成", result.message)
+        assertTrue(executed.any { it is UiAction.Click && it.target == Target.ByRef("n2") })
+    }
+
+    @Test
+    fun actionFailuresUseSeparateDefaultThreshold() = runBlocking {
+        var reviewCall: Int? = null
+        var calls = 0
+        val provider = object : ActionProvider {
+            override suspend fun nextAction(
+                goal: String,
+                summary: ScreenSummary,
+                recent: List<UiAction>,
+                hints: List<String>,
+            ): UiAction {
+                calls++
+                if (hints.any { it.contains("若目标") }) {
+                    if (reviewCall == null) reviewCall = calls
+                    return UiAction.Done("完成")
+                }
+                return UiAction.Click(Target.ByRef("n1"))
+            }
+        }
+        val loop = ExecutionLoop(
+            bridge = failingBridge(),
+            actionProvider = provider,
+            loopDetector = LoopDetector(),
+            clock = clock,
+            onStatus = {},
+        )
+        val result = loop.run("goal", "com.android.deskclock")
+
+        assertTrue(result.success)
+        assertEquals(9, reviewCall)
+    }
+
     private fun failingBridge(): DeviceBridge = object : DeviceBridge {
         override fun isReady(): Boolean = true
         override fun currentPackage(): String? = "com.android.deskclock"
@@ -138,6 +234,29 @@ class ExecutionLoopTest {
             snapshot = null,
             durationMs = 10,
         )
+        override suspend fun awaitChange(timeoutMs: Long): Boolean = false
+    }
+
+    private fun trackingBridge(
+        executed: MutableList<UiAction>,
+        failWhen: (UiAction) -> Boolean = { false },
+    ): DeviceBridge = object : DeviceBridge {
+        override fun isReady(): Boolean = true
+        override fun currentPackage(): String? = "com.android.deskclock"
+        override suspend fun snapshot(): ScreenSnapshot = snapshotWith("6:00 AM")
+        override suspend fun execute(action: UiAction): ActionResult =
+            if (failWhen(action)) {
+                ActionResult.failure("未找到目标节点", 10)
+            } else {
+                executed += action
+                ActionResult(
+                    success = true,
+                    layer = ExecutionLayer.TREE,
+                    evidence = "执行成功",
+                    snapshot = null,
+                    durationMs = 10,
+                )
+            }
         override suspend fun awaitChange(timeoutMs: Long): Boolean = false
     }
 

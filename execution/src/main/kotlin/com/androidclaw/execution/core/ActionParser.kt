@@ -54,7 +54,12 @@ class ActionParser(
             "scroll" -> {
                 val direction = parseDirection(wire.direction)
                     ?: return ParseResult.Error("scroll 动作缺少有效 direction")
-                val target = wire.target?.let { Target.ByText(it) }
+                val target = when {
+                    !wire.ref.isNullOrBlank() -> Target.ByRef(wire.ref)
+                    !wire.viewId.isNullOrBlank() -> Target.ByViewId(wire.viewId)
+                    !wire.target.isNullOrBlank() -> Target.ByText(wire.target)
+                    else -> null
+                }
                 ParseResult.Ok(
                     UiAction.Scroll(direction, wire.distance ?: 1f, target),
                     wire.thought,

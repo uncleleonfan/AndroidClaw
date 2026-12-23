@@ -1,5 +1,7 @@
 package com.androidclaw.providers
 
+import com.androidclaw.agent.core.log.OperationLog
+import com.androidclaw.agent.core.log.OperationLogLevel
 import com.androidclaw.agent.core.model.GenerationErrorCode
 import com.androidclaw.agent.core.model.ModelCallException
 import com.androidclaw.agent.core.model.ModelCapability
@@ -74,8 +76,32 @@ class OpenAiCompatibleGateway(
                 "messages=${request.messages.size}, maxTokens=${request.maxOutputTokens ?: config.maxOutputTokens}",
         )
         ProviderLog.i("streamChat request payload: ${ProviderLog.preview(payload.toString())}")
+        OperationLog.model(
+            title = "模型请求 · 流式对话",
+            detail = buildString {
+                appendLine("model=$modelId, messages=${request.messages.size}, maxTokens=${request.maxOutputTokens ?: config.maxOutputTokens}")
+                request.messages.lastOrNull()?.let { message ->
+                    appendLine("最后一条消息（${message.role}，${message.content.length} 字）：")
+                    append(message.content)
+                }
+            },
+        )
         val call = client.newCall(buildRequest(config, payload, stream = true))
         val responseStarted = AtomicBoolean(false)
+        val streamedText = StringBuilder()
+        val streamedReasoning = StringBuilder()
+        var completedEvent: ModelStreamEvent.Completed? = null
+        var usageEvent: ModelStreamEvent.Usage? = null
+        val emit: suspend (ModelStreamEvent) -> Unit = { event ->
+            when (event) {
+                is ModelStreamEvent.TextDelta -> streamedText.append(event.text)
+                is ModelStreamEvent.ReasoningDelta -> streamedReasoning.append(event.text)
+                is ModelStreamEvent.Completed -> completedEvent = event
+                is ModelStreamEvent.Usage -> usageEvent = event
+                is ModelStreamEvent.Started -> Unit
+            }
+            send(event)
+        }
 
         val response = call.awaitResponse()
         responseStarted.set(true)
@@ -106,41 +132,82 @@ class OpenAiCompatibleGateway(
                     ?: resp.header("x-trace-id")
                     ?: resp.header("x-tt-logid")
                 ProviderLog.i("streamChat Started event: providerRequestId=$providerRequestId, model=$modelId")
-                send(ModelStreamEvent.Started(providerRequestId, modelId))
+                emit(ModelStreamEvent.Started(providerRequestId, modelId))
                 when {
                     contentType.contains("text/event-stream") || contentType.contains("ndjson") -> {
                         ProviderLog.i("streamChat response mode: SSE/NDJSON")
-                        SseStreamParser(json) { event -> send(event) }.parse(body.source())
+                        SseStreamParser(json) { event -> emit(event) }.parse(body.source())
                     }
                     contentType.contains("json") || looksLikeJsonObject(body) -> {
                         ProviderLog.i("streamChat response mode: JSON (non-stream fallback)")
                         val text = body.string()
                         val events = parseNonStreamCompletion(json, text)
                         ProviderLog.i("streamChat parsed events: ${events.size}")
-                        events.forEach { send(it) }
+                        events.forEach { event -> emit(event) }
                     }
                     else -> {
                         // 某些网关不设置 Content-Type，直接输出 SSE 文本
                         ProviderLog.i("streamChat response mode: unknown, treating as SSE")
                         val text = body.string()
-                        SseStreamParser(json) { event -> send(event) }.parse(Buffer().writeUtf8(text))
+                        SseStreamParser(json) { event -> emit(event) }.parse(Buffer().writeUtf8(text))
                     }
                 }
+                OperationLog.model(
+                    title = "模型返回 · 流式对话（${completedEvent?.finishReason?.name ?: "未知结束"}）",
+                    level = OperationLogLevel.SUCCESS,
+                    detail = buildString {
+                        appendLine("model=$modelId, requestId=${providerRequestId ?: "-"}")
+                        val text = streamedText.toString()
+                        if (text.isNotBlank()) {
+                            appendLine("[正文 ${text.length} 字]")
+                            appendLine(text)
+                        }
+                        val reasoning = streamedReasoning.toString()
+                        if (reasoning.isNotBlank()) {
+                            appendLine("[推理 ${reasoning.length} 字]")
+                            appendLine(reasoning)
+                        }
+                        usageEvent?.let { event ->
+                            val usage = event.usage
+                            appendLine("usage: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, cached=${usage.cachedTokens}")
+                        }
+                    },
+                )
             }
         } catch (ce: CancellationException) {
             ProviderLog.i("streamChat cancelled")
+            OperationLog.model("模型请求已取消 · 流式对话", level = OperationLogLevel.WARN)
             call.cancel()
             throw ce
         } catch (e: ModelCallException) {
             ProviderLog.w("streamChat model error: code=${e.code}, httpStatus=${e.httpStatus}, providerCode=${e.providerCode}, message=${ProviderLog.preview(e.sanitizedMessage)}")
+            OperationLog.model(
+                title = "模型返回失败 · 流式对话（${e.code}）",
+                level = OperationLogLevel.ERROR,
+                detail = listOfNotNull(
+                    "httpStatus=${e.httpStatus}",
+                    "providerCode=${e.providerCode}",
+                    e.sanitizedMessage,
+                ).joinToString(", "),
+            )
             throw e
         } catch (t: Throwable) {
             currentCoroutineContext().ensureActive()
             if (t is IOException) {
                 ProviderLog.w("streamChat network error: ${ProviderLog.preview(t.message ?: t.javaClass.simpleName)}")
+                OperationLog.model(
+                    title = "模型返回失败 · 流式对话（网络错误）",
+                    level = OperationLogLevel.ERROR,
+                    detail = t.message ?: t.javaClass.simpleName,
+                )
                 throw ProviderErrors.fromNetwork(t, duringStream = responseStarted.get())
             }
             ProviderLog.w("streamChat unexpected error: ${t.javaClass.simpleName}: ${ProviderLog.preview(t.message)}")
+            OperationLog.model(
+                title = "模型返回失败 · 流式对话（未知错误）",
+                level = OperationLogLevel.ERROR,
+                detail = "${t.javaClass.simpleName}: ${t.message}",
+            )
             throw ModelCallException(
                 code = GenerationErrorCode.UNKNOWN,
                 retryable = true,
@@ -161,6 +228,18 @@ class OpenAiCompatibleGateway(
                 "completeText start: role=$role POST ${endpointOf(config)}, model=$modelId, maxTokens=${request.maxOutputTokens}",
             )
             ProviderLog.i("completeText request payload: ${ProviderLog.preview(payload.toString())}")
+            OperationLog.model(
+                title = "模型请求 · $role",
+                detail = buildString {
+                    appendLine("model=$modelId, maxTokens=${request.maxOutputTokens}, temperature=${request.temperature}")
+                    request.systemPrompt?.takeIf { it.isNotBlank() }?.let { system ->
+                        appendLine("[system]")
+                        appendLine(system)
+                    }
+                    appendLine("[user]")
+                    append(request.userPrompt)
+                },
+            )
             val call = client.newCall(buildRequest(config, payload, stream = false))
             try {
                 call.awaitResponse().use { resp ->
@@ -185,17 +264,40 @@ class OpenAiCompatibleGateway(
                     }
                     val usage = events.filterIsInstance<ModelStreamEvent.Usage>().lastOrNull()?.usage
                     ProviderLog.i("completeText result: usage=$usage")
+                    OperationLog.model(
+                        title = "模型返回 · $role",
+                        level = OperationLogLevel.SUCCESS,
+                        detail = buildString {
+                            appendLine("model=$modelId, chars=${content.length}, usage=$usage")
+                            append(content)
+                        },
+                    )
                     TextCompletionResult(content, usage)
                 }
             } catch (ce: CancellationException) {
                 ProviderLog.i("completeText cancelled")
+                OperationLog.model("模型请求已取消 · $role", level = OperationLogLevel.WARN)
                 call.cancel()
                 throw ce
             } catch (e: ModelCallException) {
                 ProviderLog.w("completeText model error: code=${e.code}, httpStatus=${e.httpStatus}, providerCode=${e.providerCode}, message=${ProviderLog.preview(e.sanitizedMessage)}")
+                OperationLog.model(
+                    title = "模型返回失败 · $role（${e.code}）",
+                    level = OperationLogLevel.ERROR,
+                    detail = listOfNotNull(
+                        "httpStatus=${e.httpStatus}",
+                        "providerCode=${e.providerCode}",
+                        e.sanitizedMessage,
+                    ).joinToString(", "),
+                )
                 throw e
             } catch (e: IOException) {
                 ProviderLog.w("completeText network error: ${ProviderLog.preview(e.message ?: e.javaClass.simpleName)}")
+                OperationLog.model(
+                    title = "模型返回失败 · $role（网络错误）",
+                    level = OperationLogLevel.ERROR,
+                    detail = e.message ?: e.javaClass.simpleName,
+                )
                 throw ProviderErrors.fromNetwork(e, duringStream = false)
             }
         }
@@ -339,6 +441,13 @@ class OpenAiCompatibleGateway(
         put("stream", false)
         put("max_tokens", request.maxOutputTokens)
         request.temperature?.let { put("temperature", JsonPrimitive(it)) }
+        // 豆包 Seed 系列默认开启深度思考，且思维链与最终回答共用 max_tokens；
+        // 单步动作/标题这类短文本补全额度很小，不禁用思考会被思维链吃光额度导致 content 为空。
+        if (config.provider == ModelProviderKind.DOUBAO) {
+            putJsonObject("thinking") {
+                put("type", "disabled")
+            }
+        }
         putJsonArray("messages") {
             request.systemPrompt?.takeIf { it.isNotBlank() }?.let { system ->
                 addJsonObject {

@@ -453,7 +453,7 @@ sealed interface UiCommand {
 | L3 / 登录 / 验证码 / 风控 | 助手消息内 `Handoff` 块，暂停并交还用户；完成后用户回复「继续」；命中风控 24h 禁用该 App |
 | 提示注入防护 | UI 树、OCR、截图、App 页面文案统一标 `UNTRUSTED_DATA`；指令层级 系统 > 用户 > 不可信内容；确定性策略引擎兜底（沿用 v1.0 9.3） |
 | 急停 | 对话说「停」/ 悬浮球 / 通知栏三通道合一，≤1s 终止手势、定时器与挂起确认，输出「已停止」操作块 |
-| 频控与停机 | 单任务步数上限（30）、单小时 UI 操作上限、连续失败 5 次；触发前先做「目标是否已完成」复核，仍未达成则输出 `Handoff` 交还用户，不硬熔断、不出现「熔断」文案（见 13.7） |
+| 频控与停机 | 单任务步数上限（30）、单小时 UI 操作上限、连续决策失败 5 次 / 连续动作失败 8 次（分计数器）；触发前先做「目标是否已完成」复核，复核给出普通动作则继续执行，仍未达成则输出 `Handoff` 交还用户，不硬熔断、不出现「熔断」文案（见 13.7） |
 
 ### 10.3 隐私
 
@@ -619,7 +619,7 @@ flowchart TD
 - `onStep` → `sink.onStep` → `ConversationRuntime.addStep(EXECUTE, ...)`，把每一步写回同一条助手消息。
 - `onConfirm` → `sink.requestConfirmation`，挂起并等待用户点击内联卡片（60s 超时视为拒绝）。
 
-`ExecutionLoop.run(goal, targetPackage)` 的日常一轮（`LoopLimits`：`maxSteps=30`、`stepTimeoutMs=20s`、`totalTimeoutMs=600s`、`changeTimeoutMs=800ms`、`maxConsecutiveFailures=5`）：
+`ExecutionLoop.run(goal, targetPackage)` 的日常一轮（`LoopLimits`：`maxSteps=30`、`stepTimeoutMs=20s`、`totalTimeoutMs=600s`、`changeTimeoutMs=800ms`、`maxConsecutiveDecisionFailures=5`、`maxConsecutiveActionFailures=8`）：
 
 1. **前置守卫**：`awaitResume()`（挂起恢复点）；`currentPackage()` 与 `targetPackage` 一致性校验（防用户切走或误触）；`bridge.isReady()` 校验。
 2. **感知**：`bridge.snapshot()` → `ClawAccessibilityService` 调用 `NodeScanner.scan(rootInActiveWindow, packageName)` 生成 `ScreenSnapshot`，`ScreenSummary.from(screen)` 压成给模型看的紧凑文本（节点 `ref`、控件文案、坐标等）。
@@ -660,7 +660,7 @@ flowchart TD
 - **启动时只确定目标**：`TaskRunSpec` 只有 `goal / appName / packageName / resumeNote`，没有步骤列表或计划字段（`agent-core/.../port/DeviceTaskPort.kt`）；`ConversationRuntime.executeTask` 在解析并启动 App 后直接调用 `runner.run(effectiveTask, sink)`，中间不存在规划调用。
 - **每一步重新观察、重新决策**：`ExecutionLoop.run` 的 `while (step < limits.maxSteps)` 每轮都先 `bridge.snapshot()` 抓当前无障碍树、`ScreenSummary.from(screen)` 压缩成屏幕摘要，再调用 `actionProvider.nextAction(goal, summary, recent, hints)` 只决定下一个动作；执行后 `awaitChange` 等待界面变化并**再次抓 `snapshot()` 回读**，再进入下一轮。
 - **模型被约束为单步输出**：`ModelActionProvider.SYSTEM_PROMPT` 要求「每一步只输出一个动作 JSON」，可选动作仅 `click / long_click / input / scroll / swipe / back / home / wait / done / fail`。
-- **跨步骤只保留少量工作记忆**：`recent`（最近 3 个动作）、`hints`（失败原因与循环检测提示，最多 4 条，经 `[执行反馈]` 回传）、`LoopDetector` 样本、`step` 与 `consecutiveFailures` 计数；没有计划对象。
+- **跨步骤只保留少量工作记忆**：`recent`（最近 3 个动作）、`hints`（失败原因与循环检测提示，最多 4 条，经 `[执行反馈]` 回传）、`LoopDetector` 样本、`step` 与 `consecutiveDecisionFailures / consecutiveActionFailures` 计数；没有计划对象。
 - **取舍**：优点是无需按 App 预先适配，弹窗、改版或用户中途干预后下一轮能依据新证据调整；代价是缺少全局规划，可能在同一页面反复试探（靠 `recent` / `LoopDetector` / `hints` 缓解），长链路任务步数更多。若未来要引入全局计划，可在 `TaskRunSpec` 增加可选 `plan` 作为提示约束，但仍保留每步重抓布局校正的能力；当前代码没有该能力。
 
 ### 13.10 职责边界：本地确定性逻辑 vs AI 单步决策

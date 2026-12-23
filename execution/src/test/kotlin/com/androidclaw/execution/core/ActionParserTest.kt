@@ -41,6 +41,10 @@ class ActionParserTest {
             (parser.parse("""{"action":"scroll","direction":"down"}""") as ParseResult.Ok).action,
         )
         assertEquals(
+            UiAction.Scroll(Direction.DOWN, 0.8f, Target.ByRef("n1")),
+            (parser.parse("""{"action":"scroll","direction":"down","distance":0.8,"ref":"n1"}""") as ParseResult.Ok).action,
+        )
+        assertEquals(
             UiAction.Swipe(Target.ByCoords(10, 20), Target.ByCoords(30, 40)),
             (parser.parse("""{"action":"swipe","coords":[10,20,30,40]}""") as ParseResult.Ok).action,
         )

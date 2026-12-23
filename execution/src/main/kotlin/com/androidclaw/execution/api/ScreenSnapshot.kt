@@ -40,6 +40,7 @@ data class ScreenSnapshot(
     val root: UiNode?,
     val treeHash: String,
     val timestamp: Long,
+    val truncated: Boolean = false,
 ) {
     fun flatten(): List<UiNode> {
         if (root == null) return emptyList()

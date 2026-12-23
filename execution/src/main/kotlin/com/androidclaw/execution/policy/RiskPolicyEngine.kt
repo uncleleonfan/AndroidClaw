@@ -26,6 +26,8 @@ object RiskPolicyEngine {
         "发送", "发布", "评论", "分享", "提交", "删除", "清空", "移除",
         "退出登录", "解绑", "关注", "点赞", "收藏",
     )
+    // 输入框内文案/输入内容不是按钮动作，只保留敏感凭证词的拦截
+    private val INPUT_SENSITIVE_KEYWORDS = listOf("支付密码", "密码", "验证码")
     val HANDOFF_MARKERS = listOf(
         "登录", "验证码", "人机验证", "滑动验证", "操作频繁",
         "账号异常", "青少年模式", "安全验证", "实名认证",
@@ -36,6 +38,7 @@ object RiskPolicyEngine {
         targetLabel: String?,
         appName: String,
         screenText: String = "",
+        targetRole: String? = null,
     ): RiskAssessment {
         val screenHit = HANDOFF_MARKERS.firstOrNull { screenText.contains(it) }
         if (screenHit != null) {
@@ -46,11 +49,13 @@ object RiskPolicyEngine {
                 description = "检测到需要用户接管的页面标记：$screenHit",
             )
         }
+        val isInputTarget = action is UiAction.InputText || targetRole.equals("Input", ignoreCase = true)
         val text = buildString {
             targetLabel?.let { append(it).append(' ') }
             if (action is UiAction.InputText) append(action.text)
         }
-        val l3 = L3_KEYWORDS.firstOrNull { text.contains(it) }
+        val l3Keywords = if (isInputTarget) INPUT_SENSITIVE_KEYWORDS else L3_KEYWORDS
+        val l3 = l3Keywords.firstOrNull { text.contains(it) }
         if (l3 != null) {
             return RiskAssessment(
                 decision = RiskDecision.FORBID,
@@ -59,7 +64,7 @@ object RiskPolicyEngine {
                 description = "在 $appName 执行「$l3」相关操作",
             )
         }
-        val l2 = L2_KEYWORDS.firstOrNull { text.contains(it) }
+        val l2 = if (isInputTarget) null else L2_KEYWORDS.firstOrNull { text.contains(it) }
         if (l2 != null) {
             return RiskAssessment(
                 decision = RiskDecision.CONFIRM,

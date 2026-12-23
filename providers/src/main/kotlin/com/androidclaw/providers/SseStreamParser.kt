@@ -260,8 +260,12 @@ internal fun parseNonStreamCompletion(json: Json, body: String): List<ModelStrea
         ProviderLog.i("JSON message content (${content.length} chars): ${ProviderLog.preview(content, 300)}")
         events += ModelStreamEvent.TextDelta(content)
     } else if (finish != FinishReason.CONTENT_FILTER) {
-        ProviderLog.w("JSON completion is empty and finish=$finish")
-        throw ModelCallException(GenerationErrorCode.INVALID_RESPONSE, retryable = true, sanitizedMessage = "Empty completion")
+        ProviderLog.w("JSON completion is empty and finish=$finish, reasoningChars=${reasoning?.length ?: 0}")
+        throw ModelCallException(
+            GenerationErrorCode.INVALID_RESPONSE,
+            retryable = true,
+            sanitizedMessage = "Empty completion (finish_reason=${finish.name.lowercase()})",
+        )
     }
     val usage = (root["usage"] as? JsonObject)?.let { SseStreamParser.parseUsage(it) }
     if (usage != null) {

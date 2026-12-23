@@ -234,5 +234,83 @@ class ConversationalTaskRunTest {
         )
     }
 
+    @Test
+    fun missingAppNameOffersCandidatesAndResumesWithUserChoice() = runTest {
+        val repo = InMemorySessionRepository()
+        val gateway = FakeChatGateway()
+        val clock = Clock { 1_000L }
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val launched = mutableListOf<String>()
+        val resolver = object : AppResolverPort {
+            override suspend fun resolve(utterance: String, context: ResolutionContext): AppResolution =
+                when {
+                    utterance.contains("美团") ->
+                        AppResolution.Resolved("美团", "com.sankuai.meituan", 0.98f, MatchSource.ALIAS)
+                    else -> AppResolution.Ambiguous(
+                        listOf(
+                            com.androidclaw.agent.core.port.AppCandidate("美团", "com.sankuai.meituan", 0.5f),
+                            com.androidclaw.agent.core.port.AppCandidate("瑞幸咖啡", "com.luckincoffee", 0.5f),
+                        ),
+                    )
+                }
+        }
+        val launcher = object : AppLauncherPort {
+            override suspend fun launch(packageName: String): AppLaunchResult {
+                launched += packageName
+                return AppLaunchResult.Ready("美团", packageName)
+            }
+        }
+        val runner = object : DeviceTaskRunner {
+            override suspend fun run(spec: TaskRunSpec, sink: TaskEventSink): TaskOutcome =
+                TaskOutcome.Completed("已点好咖啡")
+        }
+        val runtime = ConversationRuntime(
+            gateway = gateway,
+            repository = repo,
+            assembler = ContextAssembler(),
+            clock = clock,
+            scope = scope,
+            terminalHook = TitleService(repo, gateway, clock),
+            appResolver = resolver,
+            appLauncher = launcher,
+            taskRunner = runner,
+        )
+        val engine = ConversationEngine(
+            repository = repo,
+            runtime = runtime,
+            gateway = gateway,
+            assembler = ContextAssembler(),
+            idGenerator = IdGenerator { "clarify-${counter++}" },
+            clock = clock,
+            intentRouter = IntentRouter(knownAppNames = listOf("美团", "瑞幸咖啡")),
+        )
+        val sid = SessionId("s-clarify")
+        assertTrue(
+            engine.send(SendMessageCommand(sid, MessageId("u1"), "order a cup of coffee", requestedAt = 1_000L))
+                is CommandOutcome.Accepted,
+        )
+        advanceUntilIdle()
+
+        val firstHandoff = repo.loadSnapshot(sid)!!.messages.last().content.blocks
+            .filterIsInstance<ContentBlock.Handoff>().single()
+        assertEquals(HandoffReason.CLARIFICATION, firstHandoff.reason)
+        assertTrue(firstHandoff.message.contains("美团"))
+        assertTrue(firstHandoff.message.contains("瑞幸咖啡"))
+        assertTrue(launched.isEmpty())
+
+        assertTrue(
+            engine.send(SendMessageCommand(sid, MessageId("u2"), "美团", requestedAt = 2_000L))
+                is CommandOutcome.Accepted,
+        )
+        advanceUntilIdle()
+
+        assertEquals(listOf("com.sankuai.meituan"), launched)
+        assertTrue(
+            repo.loadSnapshot(sid)!!.messages.last().content.blocks
+                .any { it is ContentBlock.OperationStep && it.title == "已打开美团" },
+        )
+        assertEquals(0, gateway.streamRequests.size)
+    }
+
     private var counter = 0
 }

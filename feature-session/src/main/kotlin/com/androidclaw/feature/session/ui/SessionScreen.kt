@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +29,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Close
@@ -52,7 +55,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -72,12 +74,13 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,6 +112,7 @@ import com.androidclaw.feature.session.SessionNoticeAction
 import com.androidclaw.feature.session.SessionUiState
 import com.androidclaw.feature.session.SessionViewModel
 import com.androidclaw.feature.session.userMessage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -116,6 +120,7 @@ fun SessionRoute(
     viewModel: SessionViewModel,
     onOpenDrawer: () -> Unit,
     onOpenModelSettings: () -> Unit,
+    onOpenLogs: () -> Unit,
     onSessionRemoved: () -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -181,6 +186,7 @@ fun SessionRoute(
         snackbarHostState = snackbarHostState,
         onIntent = viewModel::onIntent,
         onOpenDrawer = onOpenDrawer,
+        onOpenLogs = onOpenLogs,
     )
 }
 
@@ -191,6 +197,7 @@ fun SessionScreen(
     snackbarHostState: SnackbarHostState,
     onIntent: (SessionIntent) -> Unit,
     onOpenDrawer: () -> Unit,
+    onOpenLogs: () -> Unit = {},
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -209,6 +216,9 @@ fun SessionScreen(
                     )
                 },
                 actions = {
+                    IconButton(onClick = onOpenLogs) {
+                        Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = "操作日志")
+                    }
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "会话菜单")
@@ -560,7 +570,6 @@ private fun SessionTimeline(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
     val atBottom by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -568,57 +577,55 @@ private fun SessionTimeline(
             lastVisible == null || lastVisible.index >= layout.totalItemsCount - 2
         }
     }
-    var hasNewContent by remember { mutableStateOf(false) }
     val lastMessage = state.messages.lastOrNull()
     val contentLength = lastMessage?.let {
         it.plainText.length + it.reasoningText.length + it.blocks.size * 64
     } ?: 0
+    var pendingScrollMessageId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.messages.size, contentLength, state.isBusy) {
-        if (state.messages.isNotEmpty()) {
-            if (atBottom) {
-                listState.animateScrollToItem(state.messages.lastIndex)
-                hasNewContent = false
-            } else {
-                hasNewContent = true
-            }
+    // 发送命令后出现新消息：延时等待布局稳定，再平滑滚动到最底部。
+    LaunchedEffect(lastMessage?.id?.value) {
+        val messageId = lastMessage?.id?.value ?: return@LaunchedEffect
+        pendingScrollMessageId = messageId
+        delay(AUTO_SCROLL_DELAY_MS)
+        listState.animateScrollToBottom(state.messages.lastIndex)
+        pendingScrollMessageId = null
+    }
+
+    // 流式输出期间用户仍在底部时保持跟随；不显示「有新内容」提示。
+    LaunchedEffect(contentLength) {
+        if (lastMessage != null && atBottom && pendingScrollMessageId == null) {
+            listState.animateScrollToBottom(state.messages.lastIndex)
         }
     }
 
-    Box(modifier = modifier) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            items(state.messages, key = { it.id.value }) { message ->
-                MessageItem(
-                    message = message,
-                    isBusy = state.isBusy,
-                    onIntent = onIntent,
-                )
-            }
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        items(state.messages, key = { it.id.value }) { message ->
+            MessageItem(
+                message = message,
+                isBusy = state.isBusy,
+                onIntent = onIntent,
+            )
         }
-        if (hasNewContent) {
-            FilledTonalButton(
-                onClick = {
-                    scope.launch {
-                        if (state.messages.isNotEmpty()) {
-                            listState.animateScrollToItem(state.messages.lastIndex)
-                        }
-                        hasNewContent = false
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 8.dp),
-            ) {
-                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("有新内容")
-            }
-        }
+    }
+}
+
+private const val AUTO_SCROLL_DELAY_MS = 200L
+
+/** 先定位到目标项，再补足最后一屏剩余高度，确保停在列表最底部而不是目标项顶部。 */
+private suspend fun LazyListState.animateScrollToBottom(itemIndex: Int) {
+    if (itemIndex < 0) return
+    animateScrollToItem(itemIndex)
+    val layout = layoutInfo
+    val lastVisible = layout.visibleItemsInfo.lastOrNull { it.index == itemIndex } ?: return
+    val overflow = lastVisible.offset + lastVisible.size - layout.viewportEndOffset
+    if (overflow > 0) {
+        animateScrollBy(overflow.toFloat())
     }
 }
 
@@ -944,6 +951,8 @@ private fun ComposerBar(
     onIntent: (SessionIntent) -> Unit,
 ) {
     val busy = generation as? GenerationUi.Busy
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     Surface(
         tonalElevation = 3.dp,
         shadowElevation = 6.dp,
@@ -1013,6 +1022,8 @@ private fun ComposerBar(
                 } else {
                     FilledIconButton(
                         onClick = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
                             if (composer.isEditing) {
                                 onIntent(SessionIntent.SubmitEdit(composer.text))
                             } else {

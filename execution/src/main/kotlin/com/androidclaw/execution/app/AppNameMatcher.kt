@@ -63,7 +63,8 @@ class AppNameMatcher(
         }
 
         if (hits.isEmpty()) {
-            return notInstalled ?: AppResolution.Ambiguous(emptyList())
+            // 话语未指明任何 App（如「order a cup of coffee」）：不猜测目标，返回本机可选应用供对话澄清。
+            return notInstalled ?: AppResolution.Ambiguous(fallbackCandidates(installed))
         }
 
         val maxLength = hits.maxOf { it.keywordLength }
@@ -112,6 +113,20 @@ class AppNameMatcher(
     private fun isAscii(value: String): Boolean =
         value.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
 
+    /** 未命中任何关键词时给出可选应用：优先本机已安装的内置别名应用，再补充其他已安装应用。 */
+    private fun fallbackCandidates(installed: List<InstalledApp>): List<AppCandidate> {
+        if (installed.isEmpty()) return emptyList()
+        val installedByPackage = installed.associateBy { it.packageName }
+        val preferred = aliases.mapNotNull { alias ->
+            alias.candidatePackages.firstNotNullOfOrNull { installedByPackage[it] }
+                ?: installed.firstOrNull { it.name.equals(alias.name, ignoreCase = true) }
+        }
+        return (preferred + installed)
+            .distinctBy { it.packageName }
+            .take(MAX_CLARIFICATION_CANDIDATES)
+            .map { AppCandidate(it.name, it.packageName, 0.5f) }
+    }
+
     private data class Hit(
         val appName: String,
         val packageName: String,
@@ -122,5 +137,6 @@ class AppNameMatcher(
 
     private companion object {
         const val MAX_CANDIDATES = 4
+        const val MAX_CLARIFICATION_CANDIDATES = 6
     }
 }
